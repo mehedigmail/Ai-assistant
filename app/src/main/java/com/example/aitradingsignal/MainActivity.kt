@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -21,9 +22,9 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -46,25 +47,64 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private lateinit var overlay: ImageView
+    private lateinit var signalCard: LinearLayout
     private lateinit var signalText: TextView
     private lateinit var statusText: TextView
-    private lateinit var historyText: TextView
+    private lateinit var chipRsi: TextView
+    private lateinit var chipTrend: TextView
+    private lateinit var chipPower: TextView
+    private lateinit var chipCandles: TextView
     private var running = false
 
     private fun dp(value: Int): Int {
         return (value * resources.displayMetrics.density).toInt()
     }
 
-    private fun makeButton(label: String, onClick: () -> Unit): Button {
+    private fun roundBg(
+        fill: String,
+        radiusDp: Int,
+        strokeColor: String? = null,
+        strokeDp: Int = 0
+    ): GradientDrawable {
+        val d = GradientDrawable()
+        d.shape = GradientDrawable.RECTANGLE
+        d.cornerRadius = dp(radiusDp).toFloat()
+        d.setColor(Color.parseColor(fill))
+        if (strokeColor != null) {
+            d.setStroke(dp(strokeDp), Color.parseColor(strokeColor))
+        }
+        return d
+    }
+
+    private fun makeButton(label: String, fill: String, onClick: () -> Unit): Button {
         val button = Button(this)
         button.text = label
-        button.textSize = 12f
+        button.textSize = 11f
         button.isAllCaps = false
+        button.setTextColor(Color.WHITE)
+        button.setTypeface(null, Typeface.BOLD)
+        button.setPadding(0, 0, 0, 0)
+        button.background = roundBg(fill, 12)
+        button.stateListAnimator = null
         button.setOnClickListener { onClick() }
-        val params = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        params.setMargins(dp(2), 0, dp(2), 0)
+        val params = LinearLayout.LayoutParams(0, dp(42), 1f)
+        params.setMargins(dp(3), 0, dp(3), 0)
         button.layoutParams = params
         return button
+    }
+
+    private fun makeChip(initial: String): TextView {
+        val chip = TextView(this)
+        chip.text = initial
+        chip.textSize = 11f
+        chip.setTextColor(Color.parseColor("#CFD8DC"))
+        chip.gravity = Gravity.CENTER
+        chip.setPadding(dp(2), dp(5), dp(2), dp(5))
+        chip.background = roundBg("#1E2A35", 10)
+        val params = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        params.setMargins(dp(3), 0, dp(3), 0)
+        chip.layoutParams = params
+        return chip
     }
 
     private fun ema(values: List<Double>, period: Int): Double {
@@ -97,28 +137,82 @@ class MainActivity : AppCompatActivity() {
         return 100.0 - 100.0 / (1.0 + rs)
     }
 
-    private fun showSignal(label: String, info: String, note: String) {
-        signalText.text = label
-        val color = when (label) {
-            "UP" -> "#4CAF50"
-            "DOWN" -> "#F44336"
-            else -> "#FFC107"
-        }
-        signalText.setTextColor(Color.parseColor(color))
-        statusText.text = info
+    private fun loadHistoryLines(): List<String> {
+        val prefs = getSharedPreferences("signal_prefs", MODE_PRIVATE)
+        val saved = prefs.getString("history", "") ?: ""
+        return if (saved.isEmpty()) emptyList() else saved.split("\n")
+    }
 
+    private fun addHistory(text: String) {
         val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
-        val line = "$time  $label  $note"
-        if (historyText.text.toString() == "History: empty") {
-            historyText.text = line
-        } else {
-            historyText.text = line + "\n" + historyText.text
+        val lines = ArrayList<String>(loadHistoryLines())
+        lines.add(0, "$time  $text")
+        while (lines.size > 100) {
+            lines.removeAt(lines.size - 1)
         }
+        val prefs = getSharedPreferences("signal_prefs", MODE_PRIVATE)
+        prefs.edit().putString("history", lines.joinToString("\n")).apply()
+    }
+
+    private fun clearHistory() {
+        val prefs = getSharedPreferences("signal_prefs", MODE_PRIVATE)
+        prefs.edit().remove("history").apply()
+        statusText.text = "History cleared"
+    }
+
+    private fun showHistory() {
+        val lines = loadHistoryLines()
+        val text = if (lines.isEmpty()) {
+            "No signals yet. Press Start on the chart page."
+        } else {
+            lines.joinToString("\n")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("History (${lines.size})")
+            .setMessage(text)
+            .setPositiveButton("Close", null)
+            .setNeutralButton("Clear history") { _, _ -> clearHistory() }
+            .show()
+    }
+
+    private fun showSignal(
+        label: String,
+        rsiText: String,
+        trend: String,
+        powerText: String,
+        count: Int,
+        message: String
+    ) {
+        val color: String
+        val symbol: String
+        when (label) {
+            "UP" -> {
+                color = "#00E676"
+                symbol = "▲ UP"
+            }
+            "DOWN" -> {
+                color = "#FF5252"
+                symbol = "▼ DOWN"
+            }
+            else -> {
+                color = "#FFC107"
+                symbol = "● WAIT"
+            }
+        }
+        signalText.text = symbol
+        signalText.setTextColor(Color.parseColor(color))
+        signalCard.background = roundBg("#161E26", 18, color, 2)
+        chipRsi.text = "RSI $rsiText"
+        chipTrend.text = "Trend $trend"
+        chipPower.text = "Power $powerText"
+        chipCandles.text = "Candles $count"
+        statusText.text = message
+        addHistory("$symbol   RSI $rsiText   $count candles")
     }
 
     private fun updateSignal(candles: List<Candle>, top: Int) {
         if (candles.size < 21) {
-            showSignal("WAIT", "Not enough candles: ${candles.size}", "not enough candles")
+            showSignal("WAIT", "-", "-", "-", candles.size, "Not enough candles (need 21)")
             return
         }
 
@@ -151,18 +245,19 @@ class MainActivity : AppCompatActivity() {
 
         val rsiText = String.format(Locale.US, "%.1f", rsiValue)
         val strengthText = String.format(Locale.US, "%.2f", strength)
-        val trend = if (ema5 > ema13) "up" else "down"
+        val trend = if (ema5 > ema13) "▲" else "▼"
 
-        val info = "Closed candles: ${closed.size} (last one still forming)\n" +
-            "RSI $rsiText | trend $trend | strength $strengthText"
-        showSignal(label, info, "RSI $rsiText")
+        showSignal(
+            label, rsiText, trend, strengthText, closed.size,
+            "Signal for the next 1-minute candle"
+        )
     }
 
     private fun startCapture() {
         val w = webView.width
         val h = webView.height
         if (w <= 0 || h <= 0) {
-            statusText.text = "Status: WebView not ready"
+            statusText.text = "WebView not ready"
             return
         }
         overlay.visibility = View.INVISIBLE
@@ -179,7 +274,8 @@ class MainActivity : AppCompatActivity() {
                 if (result == PixelCopy.SUCCESS) {
                     analyze(bitmap, w, h)
                 } else {
-                    statusText.text = "Capture failed: code $result"
+                    statusText.text = "Capture failed (code $result)"
+                    addHistory("● WAIT   capture failed")
                 }
             }, Handler(Looper.getMainLooper()))
         } else {
@@ -326,7 +422,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (candles.isEmpty()) {
-            statusText.text = "No candles found. Boxes: rejected=${rejectedBoxes.size}"
+            showSignal("WAIT", "-", "-", "-", 0, "No candles found. Open the chart page.")
         } else {
             updateSignal(candles, top)
         }
@@ -375,7 +471,7 @@ class MainActivity : AppCompatActivity() {
 
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
-        root.setBackgroundColor(Color.parseColor("#121212"))
+        root.setBackgroundColor(Color.parseColor("#0F1419"))
 
         webView = WebView(this)
         webView.settings.javaScriptEnabled = true
@@ -410,57 +506,82 @@ class MainActivity : AppCompatActivity() {
 
         val panel = LinearLayout(this)
         panel.orientation = LinearLayout.VERTICAL
-        panel.setBackgroundColor(Color.parseColor("#121212"))
-        panel.setPadding(dp(12), dp(8), dp(12), dp(8))
+        panel.setBackgroundColor(Color.parseColor("#0F1419"))
+        panel.setPadding(dp(10), dp(8), dp(10), dp(8))
+
+        signalCard = LinearLayout(this)
+        signalCard.orientation = LinearLayout.VERTICAL
+        signalCard.gravity = Gravity.CENTER_HORIZONTAL
+        signalCard.setPadding(dp(10), dp(6), dp(10), dp(8))
+        signalCard.background = roundBg("#161E26", 18, "#FFC107", 2)
 
         signalText = TextView(this)
-        signalText.text = "WAIT"
-        signalText.textSize = 32f
+        signalText.text = "● WAIT"
+        signalText.textSize = 30f
         signalText.setTypeface(null, Typeface.BOLD)
         signalText.setTextColor(Color.parseColor("#FFC107"))
         signalText.gravity = Gravity.CENTER
-        panel.addView(signalText)
+        signalCard.addView(signalText)
+
+        val chipRow = LinearLayout(this)
+        chipRow.orientation = LinearLayout.HORIZONTAL
+        chipRsi = makeChip("RSI -")
+        chipTrend = makeChip("Trend -")
+        chipPower = makeChip("Power -")
+        chipCandles = makeChip("Candles -")
+        chipRow.addView(chipRsi)
+        chipRow.addView(chipTrend)
+        chipRow.addView(chipPower)
+        chipRow.addView(chipCandles)
+        val chipParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+        chipParams.topMargin = dp(4)
+        chipRow.layoutParams = chipParams
+        signalCard.addView(chipRow)
 
         statusText = TextView(this)
-        statusText.text = "Status: Stopped"
-        statusText.textSize = 13f
-        statusText.setTextColor(Color.parseColor("#9E9E9E"))
+        statusText.text = "Stopped. Open the chart page and press Start."
+        statusText.textSize = 11f
+        statusText.setTextColor(Color.parseColor("#90A4AE"))
         statusText.gravity = Gravity.CENTER
-        panel.addView(statusText)
+        val statusParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+        statusParams.topMargin = dp(4)
+        statusText.layoutParams = statusParams
+        signalCard.addView(statusText)
+
+        val cardParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+        cardParams.bottomMargin = dp(8)
+        signalCard.layoutParams = cardParams
+        panel.addView(signalCard)
 
         val buttonRow = LinearLayout(this)
         buttonRow.orientation = LinearLayout.HORIZONTAL
-        buttonRow.setPadding(0, dp(8), 0, dp(8))
 
-        buttonRow.addView(makeButton("Start") {
+        buttonRow.addView(makeButton("Start", "#2E7D32") {
             running = true
             startCapture()
         })
-        buttonRow.addView(makeButton("Stop") {
+        buttonRow.addView(makeButton("Stop", "#C62828") {
             running = false
             overlay.visibility = View.GONE
-            statusText.text = "Status: Stopped"
+            statusText.text = "Stopped"
         })
-        buttonRow.addView(makeButton("Refresh") {
+        buttonRow.addView(makeButton("Refresh", "#455A64") {
             webView.reload()
         })
-        buttonRow.addView(makeButton("Clear") {
+        buttonRow.addView(makeButton("Clear", "#37474F") {
             overlay.visibility = View.GONE
-            historyText.text = "History: empty"
+            clearHistory()
+        })
+        buttonRow.addView(makeButton("History", "#1565C0") {
+            showHistory()
         })
         panel.addView(buttonRow)
-
-        historyText = TextView(this)
-        historyText.text = "History: empty"
-        historyText.textSize = 13f
-        historyText.setTextColor(Color.parseColor("#E0E0E0"))
-
-        val scroll = ScrollView(this)
-        scroll.layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(80)
-        )
-        scroll.addView(historyText)
-        panel.addView(scroll)
 
         root.addView(panel)
         setContentView(root)
