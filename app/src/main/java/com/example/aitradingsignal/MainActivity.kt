@@ -25,6 +25,10 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.abs
 
 class MainActivity : AppCompatActivity() {
 
@@ -61,6 +65,97 @@ class MainActivity : AppCompatActivity() {
         params.setMargins(dp(2), 0, dp(2), 0)
         button.layoutParams = params
         return button
+    }
+
+    private fun ema(values: List<Double>, period: Int): Double {
+        val k = 2.0 / (period + 1)
+        var e = values[0]
+        for (i in 1 until values.size) {
+            e = values[i] * k + e * (1 - k)
+        }
+        return e
+    }
+
+    private fun rsi(values: List<Double>, period: Int): Double {
+        var gain = 0.0
+        var loss = 0.0
+        for (i in 1..period) {
+            val d = values[i] - values[i - 1]
+            if (d > 0) gain += d else loss -= d
+        }
+        var avgGain = gain / period
+        var avgLoss = loss / period
+        for (i in period + 1 until values.size) {
+            val d = values[i] - values[i - 1]
+            val g = if (d > 0) d else 0.0
+            val l = if (d < 0) -d else 0.0
+            avgGain = (avgGain * (period - 1) + g) / period
+            avgLoss = (avgLoss * (period - 1) + l) / period
+        }
+        if (avgLoss == 0.0) return 100.0
+        val rs = avgGain / avgLoss
+        return 100.0 - 100.0 / (1.0 + rs)
+    }
+
+    private fun showSignal(label: String, info: String, note: String) {
+        signalText.text = label
+        val color = when (label) {
+            "UP" -> "#4CAF50"
+            "DOWN" -> "#F44336"
+            else -> "#FFC107"
+        }
+        signalText.setTextColor(Color.parseColor(color))
+        statusText.text = info
+
+        val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        val line = "$time  $label  $note"
+        if (historyText.text.toString() == "History: empty") {
+            historyText.text = line
+        } else {
+            historyText.text = line + "\n" + historyText.text
+        }
+    }
+
+    private fun updateSignal(candles: List<Candle>, top: Int) {
+        if (candles.size < 21) {
+            showSignal("WAIT", "Not enough candles: ${candles.size}", "not enough candles")
+            return
+        }
+
+        val closed = candles.subList(0, candles.size - 1)
+        val closes = ArrayList<Double>()
+        for (c in closed) {
+            val closeY = if (c.color == 1) c.bodyTop else c.bodyBottom
+            closes.add(-(top + closeY).toDouble())
+        }
+
+        val ema5 = ema(closes, 5)
+        val ema13 = ema(closes, 13)
+        val rsiValue = rsi(closes, 14)
+
+        var moveSum = 0.0
+        val start = closes.size - 14
+        for (i in start until closes.size) {
+            moveSum += abs(closes[i] - closes[i - 1])
+        }
+        val avgMove = moveSum / 14.0
+        val strength = if (avgMove > 0.0) abs(ema5 - ema13) / avgMove else 0.0
+
+        val label = when {
+            avgMove <= 0.0 -> "WAIT"
+            strength < 0.3 -> "WAIT"
+            ema5 > ema13 && rsiValue >= 50.0 && rsiValue <= 70.0 -> "UP"
+            ema5 < ema13 && rsiValue <= 50.0 && rsiValue >= 30.0 -> "DOWN"
+            else -> "WAIT"
+        }
+
+        val rsiText = String.format(Locale.US, "%.1f", rsiValue)
+        val strengthText = String.format(Locale.US, "%.2f", strength)
+        val trend = if (ema5 > ema13) "up" else "down"
+
+        val info = "Closed candles: ${closed.size} (last one still forming)\n" +
+            "RSI $rsiText | trend $trend | strength $strengthText"
+        showSignal(label, info, "RSI $rsiText")
     }
 
     private fun startCapture() {
@@ -233,9 +328,7 @@ class MainActivity : AppCompatActivity() {
         if (candles.isEmpty()) {
             statusText.text = "No candles found. Boxes: rejected=${rejectedBoxes.size}"
         } else {
-            val letters = candles.map { if (it.color == 1) "G" else "R" }
-            val lastTwelve = letters.takeLast(12)
-            statusText.text = "Candles found: ${candles.size}\nLast: ${lastTwelve.joinToString(" ")}"
+            updateSignal(candles, top)
         }
 
         val overlayBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
