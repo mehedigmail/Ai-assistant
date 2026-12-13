@@ -28,6 +28,18 @@ import androidx.appcompat.app.AppCompatActivity
 
 class MainActivity : AppCompatActivity() {
 
+    private class Candle(
+        var x: Int,
+        val color: Int,
+        var minX: Int,
+        var maxX: Int,
+        var minY: Int,
+        var maxY: Int
+    ) {
+        var bodyTop: Int = 0
+        var bodyBottom: Int = 0
+    }
+
     private lateinit var webView: WebView
     private lateinit var overlay: ImageView
     private lateinit var signalText: TextView
@@ -82,7 +94,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun analyze(bitmap: Bitmap, w: Int, h: Int) {
-        val top = (h * 0.15f).toInt()
+        val top = (h * 0.10f).toInt()
         val bottom = (h * 0.58f).toInt()
         val left = (w * 0.14f).toInt()
         val bw = w - left
@@ -107,9 +119,7 @@ class MainActivity : AppCompatActivity() {
 
         val visited = BooleanArray(bw * bh)
         val stack = IntArray(bw * bh)
-        val foundX = ArrayList<Int>()
-        val foundColor = ArrayList<Int>()
-        val okBoxes = ArrayList<Rect>()
+        val candidates = ArrayList<Candle>()
         val rejectedBoxes = ArrayList<Rect>()
 
         for (start in mask.indices) {
@@ -168,34 +178,64 @@ class MainActivity : AppCompatActivity() {
 
             val width = maxX - minX + 1
             val height = maxY - minY + 1
-            val box = Rect(left + minX, top + minY, left + maxX, top + maxY)
             if (width in 3..40 && height >= 8 && count >= 20) {
-                foundX.add((minX + maxX) / 2)
-                foundColor.add(color)
-                okBoxes.add(box)
+                candidates.add(Candle((minX + maxX) / 2, color, minX, maxX, minY, maxY))
             } else if (count >= 20) {
-                rejectedBoxes.add(box)
+                rejectedBoxes.add(Rect(left + minX, top + minY, left + maxX, top + maxY))
             }
         }
 
-        val order = foundX.indices.sortedBy { foundX[it] }
-        val letters = ArrayList<String>()
-        var lastX = -100
-        var lastColor = 0
-        for (idx in order) {
-            val x = foundX[idx]
-            val c = foundColor[idx]
-            if (c == lastColor && x - lastX < 8) continue
-            letters.add(if (c == 1) "G" else "R")
-            lastX = x
-            lastColor = c
+        candidates.sortBy { it.x }
+
+        val candles = ArrayList<Candle>()
+        for (c in candidates) {
+            val last = if (candles.isEmpty()) null else candles[candles.size - 1]
+            if (last != null && last.color == c.color && c.x - last.x < 3) {
+                last.minX = minOf(last.minX, c.minX)
+                last.maxX = maxOf(last.maxX, c.maxX)
+                last.minY = minOf(last.minY, c.minY)
+                last.maxY = maxOf(last.maxY, c.maxY)
+            } else {
+                candles.add(c)
+            }
         }
 
-        if (letters.isEmpty()) {
-            statusText.text = "No candles found. Boxes: ok=0, rejected=${rejectedBoxes.size}"
+        for (c in candles) {
+            val rows = c.maxY - c.minY + 1
+            val counts = IntArray(rows)
+            var maxCount = 0
+            for (y in c.minY..c.maxY) {
+                var n = 0
+                for (x in c.minX..c.maxX) {
+                    if (mask[y * bw + x].toInt() == c.color) n++
+                }
+                counts[y - c.minY] = n
+                if (n > maxCount) maxCount = n
+            }
+            val threshold = maxOf(3, (maxCount * 0.6f).toInt())
+            var bTop = -1
+            var bBottom = -1
+            for (i in 0 until rows) {
+                if (counts[i] >= threshold) {
+                    if (bTop == -1) bTop = i
+                    bBottom = i
+                }
+            }
+            if (bTop == -1) {
+                c.bodyTop = c.minY
+                c.bodyBottom = c.maxY
+            } else {
+                c.bodyTop = c.minY + bTop
+                c.bodyBottom = c.minY + bBottom
+            }
+        }
+
+        if (candles.isEmpty()) {
+            statusText.text = "No candles found. Boxes: rejected=${rejectedBoxes.size}"
         } else {
+            val letters = candles.map { if (it.color == 1) "G" else "R" }
             val lastTwelve = letters.takeLast(12)
-            statusText.text = "Candles found: ${letters.size}\nLast: ${lastTwelve.joinToString(" ")}"
+            statusText.text = "Candles found: ${candles.size}\nLast: ${lastTwelve.joinToString(" ")}"
         }
 
         val overlayBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -217,12 +257,19 @@ class MainActivity : AppCompatActivity() {
             canvas.drawRect(box, rejectedPaint)
         }
 
-        val okPaint = Paint()
-        okPaint.style = Paint.Style.STROKE
-        okPaint.strokeWidth = 3f
-        okPaint.color = Color.CYAN
-        for (box in okBoxes) {
-            canvas.drawRect(box, okPaint)
+        val closePaint = Paint()
+        closePaint.style = Paint.Style.FILL
+        closePaint.color = Color.WHITE
+        val openPaint = Paint()
+        openPaint.style = Paint.Style.FILL
+        openPaint.color = Color.parseColor("#FF9800")
+
+        for (c in candles) {
+            val closeY = if (c.color == 1) c.bodyTop else c.bodyBottom
+            val openY = if (c.color == 1) c.bodyBottom else c.bodyTop
+            val px = (left + c.x).toFloat()
+            canvas.drawCircle(px, (top + openY).toFloat(), 3f, openPaint)
+            canvas.drawCircle(px, (top + closeY).toFloat(), 3f, closePaint)
         }
 
         overlay.setImageBitmap(overlayBitmap)
