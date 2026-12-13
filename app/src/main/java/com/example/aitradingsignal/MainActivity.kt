@@ -41,7 +41,7 @@ class MainActivity : AppCompatActivity() {
         return button
     }
 
-    private fun captureTest() {
+    private fun detectCandles() {
         val w = webView.width
         val h = webView.height
         if (w <= 0 || h <= 0) {
@@ -50,28 +50,117 @@ class MainActivity : AppCompatActivity() {
         }
 
         val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        webView.draw(canvas)
+        webView.draw(Canvas(bitmap))
 
-        val halfHeight = h / 2
-        val pixels = IntArray(w * halfHeight)
-        bitmap.getPixels(pixels, 0, w, 0, 0, w, halfHeight)
+        val top = (h * 0.15f).toInt()
+        val bottom = (h * 0.58f).toInt()
+        val left = (w * 0.14f).toInt()
+        val bw = w - left
+        val bh = bottom - top
 
-        var green = 0
-        var red = 0
-        for (p in pixels) {
+        val pixels = IntArray(bw * bh)
+        bitmap.getPixels(pixels, 0, bw, left, top, bw, bh)
+        bitmap.recycle()
+
+        val mask = ByteArray(bw * bh)
+        for (i in pixels.indices) {
+            val p = pixels[i]
             val r = Color.red(p)
             val g = Color.green(p)
             val b = Color.blue(p)
             if (g > r + 50 && g > b + 30) {
-                green++
+                mask[i] = 1
             } else if (r > g + 80 && r > b + 60) {
-                red++
+                mask[i] = 2
             }
         }
-        bitmap.recycle()
 
-        statusText.text = "Capture OK: ${w}x${h}, green=$green, red=$red"
+        val visited = BooleanArray(bw * bh)
+        val stack = IntArray(bw * bh)
+        val foundX = ArrayList<Int>()
+        val foundColor = ArrayList<Int>()
+
+        for (start in mask.indices) {
+            if (mask[start].toInt() == 0 || visited[start]) continue
+
+            val color = mask[start].toInt()
+            var sp = 0
+            stack[sp++] = start
+            visited[start] = true
+
+            var minX = bw
+            var maxX = 0
+            var minY = bh
+            var maxY = 0
+            var count = 0
+
+            while (sp > 0) {
+                val cur = stack[--sp]
+                val cx = cur % bw
+                val cy = cur / bw
+                count++
+                if (cx < minX) minX = cx
+                if (cx > maxX) maxX = cx
+                if (cy < minY) minY = cy
+                if (cy > maxY) maxY = cy
+
+                if (cx > 0) {
+                    val n = cur - 1
+                    if (!visited[n] && mask[n].toInt() == color) {
+                        visited[n] = true
+                        stack[sp++] = n
+                    }
+                }
+                if (cx < bw - 1) {
+                    val n = cur + 1
+                    if (!visited[n] && mask[n].toInt() == color) {
+                        visited[n] = true
+                        stack[sp++] = n
+                    }
+                }
+                if (cy > 0) {
+                    val n = cur - bw
+                    if (!visited[n] && mask[n].toInt() == color) {
+                        visited[n] = true
+                        stack[sp++] = n
+                    }
+                }
+                if (cy < bh - 1) {
+                    val n = cur + bw
+                    if (!visited[n] && mask[n].toInt() == color) {
+                        visited[n] = true
+                        stack[sp++] = n
+                    }
+                }
+            }
+
+            val width = maxX - minX + 1
+            val height = maxY - minY + 1
+            if (width in 3..40 && height >= 8 && count >= 20) {
+                foundX.add((minX + maxX) / 2)
+                foundColor.add(color)
+            }
+        }
+
+        val order = foundX.indices.sortedBy { foundX[it] }
+        val letters = ArrayList<String>()
+        var lastX = -100
+        var lastColor = 0
+        for (idx in order) {
+            val x = foundX[idx]
+            val c = foundColor[idx]
+            if (c == lastColor && x - lastX < 8) continue
+            letters.add(if (c == 1) "G" else "R")
+            lastX = x
+            lastColor = c
+        }
+
+        if (letters.isEmpty()) {
+            statusText.text = "No candles found. Open the chart page and close banners."
+        } else {
+            val lastTwelve = letters.takeLast(12)
+            statusText.text = "Candles found: ${letters.size}\nLast: ${lastTwelve.joinToString(" ")}"
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -118,7 +207,7 @@ class MainActivity : AppCompatActivity() {
 
         buttonRow.addView(makeButton("Start") {
             running = true
-            captureTest()
+            detectCandles()
         })
         buttonRow.addView(makeButton("Stop") {
             running = false
