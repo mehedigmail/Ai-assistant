@@ -4,13 +4,22 @@ import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.Typeface
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
+import android.view.PixelCopy
+import android.view.View
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -20,6 +29,7 @@ import androidx.appcompat.app.AppCompatActivity
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
+    private lateinit var overlay: ImageView
     private lateinit var signalText: TextView
     private lateinit var statusText: TextView
     private lateinit var historyText: TextView
@@ -41,17 +51,37 @@ class MainActivity : AppCompatActivity() {
         return button
     }
 
-    private fun detectCandles() {
+    private fun startCapture() {
         val w = webView.width
         val h = webView.height
         if (w <= 0 || h <= 0) {
             statusText.text = "Status: WebView not ready"
             return
         }
+        overlay.visibility = View.INVISIBLE
+        overlay.postDelayed({ captureNow(w, h) }, 150)
+    }
 
+    private fun captureNow(w: Int, h: Int) {
         val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        webView.draw(Canvas(bitmap))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val loc = IntArray(2)
+            webView.getLocationInWindow(loc)
+            val rect = Rect(loc[0], loc[1], loc[0] + w, loc[1] + h)
+            PixelCopy.request(window, rect, bitmap, { result ->
+                if (result == PixelCopy.SUCCESS) {
+                    analyze(bitmap, w, h)
+                } else {
+                    statusText.text = "Capture failed: code $result"
+                }
+            }, Handler(Looper.getMainLooper()))
+        } else {
+            webView.draw(Canvas(bitmap))
+            analyze(bitmap, w, h)
+        }
+    }
 
+    private fun analyze(bitmap: Bitmap, w: Int, h: Int) {
         val top = (h * 0.15f).toInt()
         val bottom = (h * 0.58f).toInt()
         val left = (w * 0.14f).toInt()
@@ -79,6 +109,8 @@ class MainActivity : AppCompatActivity() {
         val stack = IntArray(bw * bh)
         val foundX = ArrayList<Int>()
         val foundColor = ArrayList<Int>()
+        val okBoxes = ArrayList<Rect>()
+        val rejectedBoxes = ArrayList<Rect>()
 
         for (start in mask.indices) {
             if (mask[start].toInt() == 0 || visited[start]) continue
@@ -136,9 +168,13 @@ class MainActivity : AppCompatActivity() {
 
             val width = maxX - minX + 1
             val height = maxY - minY + 1
+            val box = Rect(left + minX, top + minY, left + maxX, top + maxY)
             if (width in 3..40 && height >= 8 && count >= 20) {
                 foundX.add((minX + maxX) / 2)
                 foundColor.add(color)
+                okBoxes.add(box)
+            } else if (count >= 20) {
+                rejectedBoxes.add(box)
             }
         }
 
@@ -156,11 +192,41 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (letters.isEmpty()) {
-            statusText.text = "No candles found. Open the chart page and close banners."
+            statusText.text = "No candles found. Boxes: ok=0, rejected=${rejectedBoxes.size}"
         } else {
             val lastTwelve = letters.takeLast(12)
             statusText.text = "Candles found: ${letters.size}\nLast: ${lastTwelve.joinToString(" ")}"
         }
+
+        val overlayBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(overlayBitmap)
+
+        val framePaint = Paint()
+        framePaint.style = Paint.Style.STROKE
+        framePaint.strokeWidth = 3f
+        framePaint.color = Color.YELLOW
+        canvas.drawRect(
+            left.toFloat(), top.toFloat(), (left + bw).toFloat(), (top + bh).toFloat(), framePaint
+        )
+
+        val rejectedPaint = Paint()
+        rejectedPaint.style = Paint.Style.STROKE
+        rejectedPaint.strokeWidth = 2f
+        rejectedPaint.color = Color.MAGENTA
+        for (box in rejectedBoxes) {
+            canvas.drawRect(box, rejectedPaint)
+        }
+
+        val okPaint = Paint()
+        okPaint.style = Paint.Style.STROKE
+        okPaint.strokeWidth = 3f
+        okPaint.color = Color.CYAN
+        for (box in okBoxes) {
+            canvas.drawRect(box, okPaint)
+        }
+
+        overlay.setImageBitmap(overlayBitmap)
+        overlay.visibility = View.VISIBLE
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -176,10 +242,31 @@ class MainActivity : AppCompatActivity() {
         webView.settings.domStorageEnabled = true
         webView.webViewClient = WebViewClient()
         webView.webChromeClient = WebChromeClient()
-        webView.layoutParams = LinearLayout.LayoutParams(
+
+        overlay = ImageView(this)
+        overlay.scaleType = ImageView.ScaleType.FIT_XY
+        overlay.isClickable = false
+        overlay.visibility = View.GONE
+
+        val container = FrameLayout(this)
+        container.layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
         )
-        root.addView(webView)
+        container.addView(
+            webView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        container.addView(
+            overlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        root.addView(container)
 
         val panel = LinearLayout(this)
         panel.orientation = LinearLayout.VERTICAL
@@ -207,16 +294,18 @@ class MainActivity : AppCompatActivity() {
 
         buttonRow.addView(makeButton("Start") {
             running = true
-            detectCandles()
+            startCapture()
         })
         buttonRow.addView(makeButton("Stop") {
             running = false
+            overlay.visibility = View.GONE
             statusText.text = "Status: Stopped"
         })
         buttonRow.addView(makeButton("Refresh") {
             webView.reload()
         })
         buttonRow.addView(makeButton("Clear") {
+            overlay.visibility = View.GONE
             historyText.text = "History: empty"
         })
         panel.addView(buttonRow)
