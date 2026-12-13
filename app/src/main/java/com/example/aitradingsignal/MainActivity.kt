@@ -1,6 +1,8 @@
 package com.example.aitradingsignal
 
 import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
@@ -37,6 +39,39 @@ class MainActivity : AppCompatActivity() {
         params.setMargins(dp(2), 0, dp(2), 0)
         button.layoutParams = params
         return button
+    }
+
+    private fun captureTest() {
+        val w = webView.width
+        val h = webView.height
+        if (w <= 0 || h <= 0) {
+            statusText.text = "Status: WebView not ready"
+            return
+        }
+
+        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        webView.draw(canvas)
+
+        val halfHeight = h / 2
+        val pixels = IntArray(w * halfHeight)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, halfHeight)
+
+        var green = 0
+        var red = 0
+        for (p in pixels) {
+            val r = Color.red(p)
+            val g = Color.green(p)
+            val b = Color.blue(p)
+            if (g > r + 50 && g > b + 30) {
+                green++
+            } else if (r > g + 80 && r > b + 60) {
+                red++
+            }
+        }
+        bitmap.recycle()
+
+        statusText.text = "Capture OK: ${w}x${h}, green=$green, red=$red"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -83,7 +118,7 @@ class MainActivity : AppCompatActivity() {
 
         buttonRow.addView(makeButton("Start") {
             running = true
-            statusText.text = "Status: Running (signal engine not added yet)"
+            captureTest()
         })
         buttonRow.addView(makeButton("Stop") {
             running = false
