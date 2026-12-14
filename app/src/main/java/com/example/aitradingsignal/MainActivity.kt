@@ -46,7 +46,21 @@ class MainActivity : AppCompatActivity() {
         var bodyBottom: Int = 0
     }
 
-    private class Pending(val label: String, val minute: Long)
+    private class Pending(val id: String, val label: String, val minute: Long)
+
+    private val strategyIds = listOf("A", "B", "C", "D", "E", "F", "G", "H", "I", "J")
+    private val strategyNames = mapOf(
+        "A" to "Trend",
+        "B" to "RSI reversal",
+        "C" to "Streak reversal",
+        "D" to "Follow last candle",
+        "E" to "Opposite last candle",
+        "F" to "Trend pullback",
+        "G" to "Big candle reversal",
+        "H" to "Big candle follow",
+        "I" to "Range bounce",
+        "J" to "Breakout"
+    )
 
     private lateinit var webView: WebView
     private lateinit var overlay: ImageView
@@ -86,6 +100,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun prefs() = getSharedPreferences("signal_prefs", MODE_PRIVATE)
+
+    private fun timeText(minute: Long): String {
+        return SimpleDateFormat("HH:mm", Locale.US).format(Date(minute * 60000))
+    }
+
+    private fun arrow(label: String): String {
+        return when (label) {
+            "UP" -> "▲"
+            "DOWN" -> "▼"
+            else -> "-"
+        }
+    }
 
     private fun roundBg(
         fill: String,
@@ -186,12 +212,42 @@ class MainActivity : AppCompatActivity() {
         val d = p.getInt("draws", 0)
         val total = w + l
         if (total == 0) {
-            statsText.text = "W $w  ·  L $l  ·  D $d  ·  no result yet"
+            statsText.text = "Main: W $w  ·  L $l  ·  D $d  ·  no result yet"
         } else {
             val pct = w * 100.0 / total
-            statsText.text = "W $w  ·  L $l  ·  D $d  ·  " +
+            statsText.text = "Main: W $w  ·  L $l  ·  D $d  ·  " +
                 String.format(Locale.US, "%.1f", pct) + "%  (need 57%+)"
         }
+    }
+
+    private fun windowStats(id: String): Pair<Int, Int> {
+        val s = prefs().getString("res_$id", "") ?: ""
+        var w = 0
+        var l = 0
+        for (ch in s) {
+            if (ch == 'W') w++ else if (ch == 'L') l++
+        }
+        return Pair(w, l)
+    }
+
+    private fun recordWindow(id: String, ch: Char) {
+        var s = (prefs().getString("res_$id", "") ?: "") + ch
+        if (s.length > 60) {
+            s = s.substring(s.length - 60)
+        }
+        prefs().edit().putString("res_$id", s).apply()
+    }
+
+    private fun scoreBlock(): String {
+        val sb = StringBuilder("Strategy scores (last 60 results):\n")
+        for (id in strategyIds) {
+            val (w, l) = windowStats(id)
+            val total = w + l
+            val pct = if (total == 0) "-" else String.format(Locale.US, "%.0f%%", w * 100.0 / total)
+            sb.append("$id ${strategyNames[id] ?: id}: $w/$total  $pct\n")
+        }
+        sb.append("\n")
+        return sb.toString()
     }
 
     private fun loadHistoryLines(): List<String> {
@@ -228,14 +284,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun showHistory() {
         val lines = loadHistoryLines()
-        val text = if (lines.isEmpty()) {
+        val body = if (lines.isEmpty()) {
             "No signals yet. Press Start on the chart page."
         } else {
             lines.joinToString("\n")
         }
         AlertDialog.Builder(this)
             .setTitle("History (${lines.size})")
-            .setMessage(text)
+            .setMessage(scoreBlock() + body)
             .setPositiveButton("Close", null)
             .setNeutralButton("Clear history") { _, _ -> clearHistory() }
             .show()
@@ -244,7 +300,7 @@ class MainActivity : AppCompatActivity() {
     private fun confirmReset() {
         AlertDialog.Builder(this)
             .setTitle("Reset score and history?")
-            .setMessage("Wins, losses, draws and the history list will be deleted.")
+            .setMessage("All scores, results and the history list will be deleted.")
             .setPositiveButton("Yes, reset") { _, _ -> resetAll() }
             .setNegativeButton("No", null)
             .show()
@@ -256,7 +312,8 @@ class MainActivity : AppCompatActivity() {
         trend: String,
         powerText: String,
         count: Int,
-        message: String
+        message: String,
+        note: String
     ) {
         val color: String
         val symbol: String
@@ -282,54 +339,84 @@ class MainActivity : AppCompatActivity() {
         chipPower.text = "Power $powerText"
         chipCandles.text = "Candles $count"
         setStatus(message)
-        addHistory("SIGNAL  $symbol   RSI $rsiText   $count candles")
+        addHistory("SIGNAL  $symbol   $note")
     }
 
     private fun evaluatePending(candles: List<Candle>, minuteNow: Long) {
-        val iterator = pendingList.iterator()
-        while (iterator.hasNext()) {
-            val p = iterator.next()
-            val diff = minuteNow - p.minute
-            if (diff < 2L) continue
-            iterator.remove()
+        val due = ArrayList<Pending>()
+        for (p in pendingList) {
+            if (minuteNow - p.minute >= 2L) due.add(p)
+        }
+        if (due.isEmpty()) return
+        pendingList.removeAll(due)
 
-            val arrow = if (p.label == "UP") "▲ UP" else "▼ DOWN"
-            if (diff > 2L) {
-                addHistory("RESULT  skipped ($arrow)  a check was missed")
+        val minutes = ArrayList<Long>()
+        for (p in due) {
+            if (!minutes.contains(p.minute)) minutes.add(p.minute)
+        }
+
+        for (pm in minutes) {
+            val tradeTime = timeText(pm + 1)
+            val closeTime = timeText(pm + 2) + ":00"
+
+            if (minuteNow - pm > 2L) {
+                addHistory("RESULT  $tradeTime candle skipped (a check was missed)")
                 continue
             }
             if (candles.size < 3) {
-                addHistory("RESULT  unknown ($arrow)  too few candles")
+                addHistory("RESULT  $tradeTime candle unknown (too few candles)")
                 continue
             }
 
             val c = candles[candles.size - 2]
-            val tradeTime = SimpleDateFormat("HH:mm", Locale.US)
-                .format(Date((p.minute + 1) * 60000))
-            val bodyHeight = c.bodyBottom - c.bodyTop + 1
-            val letter = if (c.color == 1) "G" else "R"
+            val flat = c.bodyBottom - c.bodyTop + 1 <= 2
+            val letter = if (flat) "flat" else if (c.color == 1) "G" else "R"
 
-            if (bodyHeight <= 2) {
-                addCount("draws")
-                addHistory("RESULT  = DRAW ($arrow, $tradeTime candle flat)")
-            } else {
-                val win = (p.label == "UP" && c.color == 1) ||
-                    (p.label == "DOWN" && c.color == 2)
-                if (win) {
-                    addCount("wins")
-                    addHistory("RESULT  ✔ WIN ($arrow, $tradeTime candle $letter)")
+            val parts = ArrayList<String>()
+            for (p in due) {
+                if (p.minute != pm) continue
+                val outcome: Int
+                if (flat) {
+                    outcome = 0
+                } else if ((p.label == "UP" && c.color == 1) || (p.label == "DOWN" && c.color == 2)) {
+                    outcome = 1
                 } else {
-                    addCount("losses")
-                    addHistory("RESULT  ✘ LOSS ($arrow, $tradeTime candle $letter)")
+                    outcome = -1
+                }
+                val mark = if (outcome == 1) "✔" else if (outcome == -1) "✘" else "="
+
+                if (p.id == "MAIN") {
+                    if (outcome == 1) {
+                        addCount("wins")
+                    } else if (outcome == -1) {
+                        addCount("losses")
+                    } else {
+                        addCount("draws")
+                    }
+                    parts.add("MAIN $mark")
+                } else {
+                    if (outcome == 1) {
+                        recordWindow(p.id, 'W')
+                    } else if (outcome == -1) {
+                        recordWindow(p.id, 'L')
+                    }
+                    parts.add(p.id + mark)
                 }
             }
+            addHistory(
+                "RESULT  $tradeTime candle $letter (closed $closeTime)  " +
+                    parts.joinToString(" ")
+            )
         }
         refreshStats()
     }
 
     private fun updateSignal(candles: List<Candle>, top: Int, minuteNow: Long) {
         if (candles.size < 21) {
-            showSignal("WAIT", "-", "-", "-", candles.size, "Not enough candles (need 21)")
+            showSignal(
+                "WAIT", "-", "-", "-", candles.size,
+                "Not enough candles (need 21)", "not enough candles"
+            )
             return
         }
 
@@ -342,16 +429,17 @@ class MainActivity : AppCompatActivity() {
         val ema5 = ema(closes, 5)
         val ema13 = ema(closes, 13)
         val rsiValue = rsi(closes, 14)
+        val trendUp = ema5 > ema13
 
         var moveSum = 0.0
-        val start = closes.size - 14
-        for (i in start until closes.size) {
+        val startIdx = closes.size - 14
+        for (i in startIdx until closes.size) {
             moveSum += abs(closes[i] - closes[i - 1])
         }
         val avgMove = moveSum / 14.0
         val strength = if (avgMove > 0.0) abs(ema5 - ema13) / avgMove else 0.0
 
-        val label = when {
+        val labelA = when {
             avgMove <= 0.0 -> "WAIT"
             strength < 0.3 -> "WAIT"
             ema5 > ema13 && rsiValue >= 50.0 && rsiValue <= 70.0 -> "UP"
@@ -359,18 +447,177 @@ class MainActivity : AppCompatActivity() {
             else -> "WAIT"
         }
 
-        if (label == "UP" || label == "DOWN") {
-            pendingList.add(Pending(label, minuteNow))
+        val labelB = when {
+            rsiValue <= 35.0 -> "UP"
+            rsiValue >= 65.0 -> "DOWN"
+            else -> "WAIT"
         }
 
+        val closed = candles.subList(0, candles.size - 1)
+        val n = closed.size
+        val last = closed[n - 1]
+        val lastFlat = last.bodyBottom - last.bodyTop + 1 <= 2
+
+        val labelD = if (lastFlat) "WAIT" else if (last.color == 1) "UP" else "DOWN"
+        val labelE = if (lastFlat) "WAIT" else if (last.color == 1) "DOWN" else "UP"
+
+        val sameThree = closed[n - 1].color == closed[n - 2].color &&
+            closed[n - 2].color == closed[n - 3].color
+        val labelC = if (sameThree) {
+            if (closed[n - 1].color == 1) "DOWN" else "UP"
+        } else {
+            "WAIT"
+        }
+
+        val closeVals = ArrayList<Double>()
+        val openVals = ArrayList<Double>()
+        val highVals = ArrayList<Double>()
+        val lowVals = ArrayList<Double>()
+        for (c in closed) {
+            val cy = if (c.color == 1) c.bodyTop else c.bodyBottom
+            val oy = if (c.color == 1) c.bodyBottom else c.bodyTop
+            closeVals.add(-(top + cy).toDouble())
+            openVals.add(-(top + oy).toDouble())
+            highVals.add(-(top + c.minY).toDouble())
+            lowVals.add(-(top + c.maxY).toDouble())
+        }
+
+        val labelF = when {
+            lastFlat -> "WAIT"
+            trendUp && last.color == 2 -> "UP"
+            !trendUp && last.color == 1 -> "DOWN"
+            else -> "WAIT"
+        }
+
+        var bodySum = 0.0
+        for (i in n - 14 until n) {
+            bodySum += abs(closeVals[i] - openVals[i])
+        }
+        val avgBody = bodySum / 14.0
+        val lastBody = abs(closeVals[n - 1] - openVals[n - 1])
+        val big = avgBody > 0.0 && lastBody > 2.0 * avgBody
+        val labelG = if (!big) "WAIT" else if (last.color == 1) "DOWN" else "UP"
+        val labelH = if (!big) "WAIT" else if (last.color == 1) "UP" else "DOWN"
+
+        var hi20 = highVals[n - 20]
+        var lo20 = lowVals[n - 20]
+        for (i in n - 20 until n) {
+            if (highVals[i] > hi20) hi20 = highVals[i]
+            if (lowVals[i] < lo20) lo20 = lowVals[i]
+        }
+        val lastClose = closeVals[n - 1]
+        val labelI = if (hi20 > lo20) {
+            val pos = (lastClose - lo20) / (hi20 - lo20)
+            if (pos >= 0.9) "DOWN" else if (pos <= 0.1) "UP" else "WAIT"
+        } else {
+            "WAIT"
+        }
+
+        var hi10 = highVals[n - 11]
+        var lo10 = lowVals[n - 11]
+        for (i in n - 11 until n - 1) {
+            if (highVals[i] > hi10) hi10 = highVals[i]
+            if (lowVals[i] < lo10) lo10 = lowVals[i]
+        }
+        val labelJ = if (lastClose > hi10) "UP" else if (lastClose < lo10) "DOWN" else "WAIT"
+
+        val preds = linkedMapOf(
+            "A" to labelA,
+            "B" to labelB,
+            "C" to labelC,
+            "D" to labelD,
+            "E" to labelE,
+            "F" to labelF,
+            "G" to labelG,
+            "H" to labelH,
+            "I" to labelI,
+            "J" to labelJ
+        )
+
+        for (id in strategyIds) {
+            val l = preds[id] ?: "WAIT"
+            if (l != "WAIT") {
+                pendingList.add(Pending(id, l, minuteNow))
+            }
+        }
+
+        val qualified = ArrayList<String>()
+        var bestAnyId = ""
+        var bestAnyRate = -1.0
+        var bestAnyN = 0
+        var maxN = 0
+        for (id in strategyIds) {
+            val (w, l) = windowStats(id)
+            val cnt = w + l
+            if (cnt > maxN) maxN = cnt
+            if (cnt >= 30) {
+                val rate = w * 100.0 / cnt
+                if (rate > bestAnyRate) {
+                    bestAnyRate = rate
+                    bestAnyId = id
+                    bestAnyN = cnt
+                }
+                if (rate >= 60.0) qualified.add(id)
+            }
+        }
+
+        var upVotes = 0
+        var downVotes = 0
+        var refId = ""
+        var refRate = -1.0
+        var refN = 0
+        for (id in qualified) {
+            val pred = preds[id] ?: "WAIT"
+            if (pred == "WAIT") continue
+            if (pred == "UP") upVotes++ else downVotes++
+            val (w, l) = windowStats(id)
+            val cnt = w + l
+            val rate = w * 100.0 / cnt
+            if (rate > refRate) {
+                refRate = rate
+                refId = id
+                refN = cnt
+            }
+        }
+
+        val forCandle = timeText(minuteNow + 1)
+        val mainLabel: String
+        val message: String
+        if (qualified.isEmpty()) {
+            mainLabel = "WAIT"
+            if (bestAnyId.isNotEmpty()) {
+                val rateText = String.format(Locale.US, "%.0f", bestAnyRate)
+                val name = strategyNames[bestAnyId] ?: bestAnyId
+                message = "No strategy at 60% yet. Best: $name $rateText% of $bestAnyN"
+            } else {
+                message = "Collecting data: best strategy has $maxN/30 results"
+            }
+        } else if (upVotes == 0 && downVotes == 0) {
+            mainLabel = "WAIT"
+            message = "${qualified.size} proven strategies, no setup right now"
+        } else if (upVotes > 0 && downVotes > 0) {
+            mainLabel = "WAIT"
+            message = "Proven strategies disagree ($upVotes up, $downVotes down)"
+        } else {
+            mainLabel = if (upVotes > 0) "UP" else "DOWN"
+            val level = if (refN >= 60 && refRate >= 64.0) "HIGH" else "LOW"
+            val rateText = String.format(Locale.US, "%.0f", refRate)
+            val name = strategyNames[refId] ?: refId
+            val agree = upVotes + downVotes
+            message = "Enter at $forCandle:00, 1 min  •  evidence $level ($name $rateText% of $refN), $agree agree"
+        }
+
+        if (mainLabel == "UP" || mainLabel == "DOWN") {
+            pendingList.add(Pending("MAIN", mainLabel, minuteNow))
+        }
+
+        val predLine = strategyIds.joinToString(" ") { id -> id + arrow(preds[id] ?: "WAIT") }
         val rsiText = String.format(Locale.US, "%.1f", rsiValue)
         val strengthText = String.format(Locale.US, "%.2f", strength)
-        val trend = if (ema5 > ema13) "▲" else "▼"
+        val trend = if (trendUp) "▲" else "▼"
+        val note = "for $forCandle candle | $predLine | RSI $rsiText"
 
-        showSignal(
-            label, rsiText, trend, strengthText, candles.size,
-            "Signal for the next 1-minute candle"
-        )
+        showSignal(mainLabel, rsiText, trend, strengthText, candles.size, message, note)
     }
 
     private fun keepRegular(list: List<Candle>, dropped: MutableList<Candle>): List<Candle> {
@@ -486,31 +733,31 @@ class MainActivity : AppCompatActivity() {
                 if (cy > maxY) maxY = cy
 
                 if (cx > 0) {
-                    val n = cur - 1
-                    if (!visited[n] && mask[n].toInt() == color) {
-                        visited[n] = true
-                        stack[sp++] = n
+                    val nb = cur - 1
+                    if (!visited[nb] && mask[nb].toInt() == color) {
+                        visited[nb] = true
+                        stack[sp++] = nb
                     }
                 }
                 if (cx < bw - 1) {
-                    val n = cur + 1
-                    if (!visited[n] && mask[n].toInt() == color) {
-                        visited[n] = true
-                        stack[sp++] = n
+                    val nb = cur + 1
+                    if (!visited[nb] && mask[nb].toInt() == color) {
+                        visited[nb] = true
+                        stack[sp++] = nb
                     }
                 }
                 if (cy > 0) {
-                    val n = cur - bw
-                    if (!visited[n] && mask[n].toInt() == color) {
-                        visited[n] = true
-                        stack[sp++] = n
+                    val nb = cur - bw
+                    if (!visited[nb] && mask[nb].toInt() == color) {
+                        visited[nb] = true
+                        stack[sp++] = nb
                     }
                 }
                 if (cy < bh - 1) {
-                    val n = cur + bw
-                    if (!visited[n] && mask[n].toInt() == color) {
-                        visited[n] = true
-                        stack[sp++] = n
+                    val nb = cur + bw
+                    if (!visited[nb] && mask[nb].toInt() == color) {
+                        visited[nb] = true
+                        stack[sp++] = nb
                     }
                 }
             }
@@ -552,12 +799,12 @@ class MainActivity : AppCompatActivity() {
             val counts = IntArray(rows)
             var maxCount = 0
             for (y in c.minY..c.maxY) {
-                var n = 0
+                var cnt = 0
                 for (x in c.minX..c.maxX) {
-                    if (mask[y * bw + x].toInt() == c.color) n++
+                    if (mask[y * bw + x].toInt() == c.color) cnt++
                 }
-                counts[y - c.minY] = n
-                if (n > maxCount) maxCount = n
+                counts[y - c.minY] = cnt
+                if (cnt > maxCount) maxCount = cnt
             }
             val threshold = maxOf(3, (maxCount * 0.6f).toInt())
             var bTop = -1
@@ -580,7 +827,10 @@ class MainActivity : AppCompatActivity() {
         val minuteNow = System.currentTimeMillis() / 60000
         evaluatePending(candles, minuteNow)
         if (candles.isEmpty()) {
-            showSignal("WAIT", "-", "-", "-", 0, "No candles found. Open the chart page.")
+            showSignal(
+                "WAIT", "-", "-", "-", 0,
+                "No candles found. Open the chart page.", "no candles found"
+            )
         } else {
             updateSignal(candles, top, minuteNow)
         }
@@ -617,6 +867,18 @@ class MainActivity : AppCompatActivity() {
             val px = (left + c.x).toFloat()
             canvas.drawCircle(px, (top + openY).toFloat(), 3f, openPaint)
             canvas.drawCircle(px, (top + closeY).toFloat(), 3f, closePaint)
+        }
+
+        val textPaint = Paint()
+        textPaint.textSize = 30f
+        textPaint.isFakeBoldText = true
+        if (candles.size >= 2) {
+            val f = candles[candles.size - 1]
+            val r = candles[candles.size - 2]
+            textPaint.color = Color.WHITE
+            canvas.drawText("F", (left + f.x - 8).toFloat(), (top + f.minY - 8).toFloat(), textPaint)
+            textPaint.color = Color.CYAN
+            canvas.drawText("R", (left + r.x - 8).toFloat(), (top + r.minY - 8).toFloat(), textPaint)
         }
 
         overlay.setImageBitmap(overlayBitmap)
