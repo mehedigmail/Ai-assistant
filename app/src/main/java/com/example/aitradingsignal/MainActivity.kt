@@ -15,6 +15,7 @@ import android.os.Looper
 import android.view.Gravity
 import android.view.PixelCopy
 import android.view.View
+import android.view.WindowManager
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -50,15 +51,40 @@ class MainActivity : AppCompatActivity() {
     private lateinit var signalCard: LinearLayout
     private lateinit var signalText: TextView
     private lateinit var statusText: TextView
+    private lateinit var statsText: TextView
     private lateinit var chipRsi: TextView
     private lateinit var chipTrend: TextView
     private lateinit var chipPower: TextView
     private lateinit var chipCandles: TextView
+
     private var running = false
+    private var pendingLabel: String? = null
+    private var pendingMinute = 0L
+    private var statusBase = ""
+    private var lastCaptureMinute = -1L
+
+    private val handler = Handler(Looper.getMainLooper())
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            if (!running) return
+            val now = System.currentTimeMillis()
+            val sec = ((now / 1000) % 60).toInt()
+            val minute = now / 60000
+            if (sec in 48..53 && minute != lastCaptureMinute) {
+                lastCaptureMinute = minute
+                startCapture()
+            }
+            refreshStatus()
+            handler.postDelayed(this, 500)
+        }
+    }
 
     private fun dp(value: Int): Int {
         return (value * resources.displayMetrics.density).toInt()
     }
+
+    private fun prefs() = getSharedPreferences("signal_prefs", MODE_PRIVATE)
 
     private fun roundBg(
         fill: String,
@@ -137,9 +163,38 @@ class MainActivity : AppCompatActivity() {
         return 100.0 - 100.0 / (1.0 + rs)
     }
 
+    private fun refreshStatus() {
+        if (!running) {
+            statusText.text = statusBase
+            return
+        }
+        val sec = ((System.currentTimeMillis() / 1000) % 60).toInt()
+        val wait = if (sec <= 48) 48 - sec else 108 - sec
+        statusText.text = "$statusBase  •  next check in ${wait}s"
+    }
+
+    private fun setStatus(message: String) {
+        statusBase = message
+        refreshStatus()
+    }
+
+    private fun refreshStats() {
+        val p = prefs()
+        val w = p.getInt("wins", 0)
+        val l = p.getInt("losses", 0)
+        val d = p.getInt("draws", 0)
+        val total = w + l
+        if (total == 0) {
+            statsText.text = "W $w  ·  L $l  ·  D $d  ·  no result yet"
+        } else {
+            val pct = w * 100.0 / total
+            statsText.text = "W $w  ·  L $l  ·  D $d  ·  " +
+                String.format(Locale.US, "%.1f", pct) + "%  (need 57%+)"
+        }
+    }
+
     private fun loadHistoryLines(): List<String> {
-        val prefs = getSharedPreferences("signal_prefs", MODE_PRIVATE)
-        val saved = prefs.getString("history", "") ?: ""
+        val saved = prefs().getString("history", "") ?: ""
         return if (saved.isEmpty()) emptyList() else saved.split("\n")
     }
 
@@ -147,17 +202,22 @@ class MainActivity : AppCompatActivity() {
         val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         val lines = ArrayList<String>(loadHistoryLines())
         lines.add(0, "$time  $text")
-        while (lines.size > 100) {
+        while (lines.size > 200) {
             lines.removeAt(lines.size - 1)
         }
-        val prefs = getSharedPreferences("signal_prefs", MODE_PRIVATE)
-        prefs.edit().putString("history", lines.joinToString("\n")).apply()
+        prefs().edit().putString("history", lines.joinToString("\n")).apply()
     }
 
     private fun clearHistory() {
-        val prefs = getSharedPreferences("signal_prefs", MODE_PRIVATE)
-        prefs.edit().remove("history").apply()
-        statusText.text = "History cleared"
+        prefs().edit().remove("history").apply()
+        setStatus("History cleared")
+    }
+
+    private fun resetAll() {
+        prefs().edit().clear().apply()
+        pendingLabel = null
+        refreshStats()
+        setStatus("Score and history cleared")
     }
 
     private fun showHistory() {
@@ -172,6 +232,15 @@ class MainActivity : AppCompatActivity() {
             .setMessage(text)
             .setPositiveButton("Close", null)
             .setNeutralButton("Clear history") { _, _ -> clearHistory() }
+            .show()
+    }
+
+    private fun confirmReset() {
+        AlertDialog.Builder(this)
+            .setTitle("Reset score and history?")
+            .setMessage("Wins, losses, draws and the history list will be deleted.")
+            .setPositiveButton("Yes, reset") { _, _ -> resetAll() }
+            .setNegativeButton("No", null)
             .show()
     }
 
@@ -206,11 +275,49 @@ class MainActivity : AppCompatActivity() {
         chipTrend.text = "Trend $trend"
         chipPower.text = "Power $powerText"
         chipCandles.text = "Candles $count"
-        statusText.text = message
-        addHistory("$symbol   RSI $rsiText   $count candles")
+        setStatus(message)
+        addHistory("SIGNAL  $symbol   RSI $rsiText   $count candles")
     }
 
-    private fun updateSignal(candles: List<Candle>, top: Int) {
+    private fun evaluatePending(candles: List<Candle>, minuteNow: Long) {
+        val label = pendingLabel ?: return
+        pendingLabel = null
+        val arrow = if (label == "UP") "▲ UP" else "▼ DOWN"
+
+        if (minuteNow - pendingMinute != 1L) {
+            addHistory("RESULT  skipped ($arrow)  a check was missed")
+            return
+        }
+        if (candles.size < 3) {
+            addHistory("RESULT  unknown ($arrow)  too few candles")
+            return
+        }
+
+        val c = candles[candles.size - 2]
+        val bodyHeight = c.bodyBottom - c.bodyTop + 1
+        val letter = if (c.color == 1) "G" else "R"
+        val edit = prefs().edit()
+        val text: String
+
+        if (bodyHeight <= 2) {
+            edit.putInt("draws", prefs().getInt("draws", 0) + 1)
+            text = "RESULT  = DRAW ($arrow, candle flat)"
+        } else {
+            val win = (label == "UP" && c.color == 1) || (label == "DOWN" && c.color == 2)
+            if (win) {
+                edit.putInt("wins", prefs().getInt("wins", 0) + 1)
+                text = "RESULT  ✔ WIN ($arrow, candle $letter)"
+            } else {
+                edit.putInt("losses", prefs().getInt("losses", 0) + 1)
+                text = "RESULT  ✘ LOSS ($arrow, candle $letter)"
+            }
+        }
+        edit.apply()
+        addHistory(text)
+        refreshStats()
+    }
+
+    private fun updateSignal(candles: List<Candle>, top: Int, minuteNow: Long) {
         if (candles.size < 21) {
             showSignal("WAIT", "-", "-", "-", candles.size, "Not enough candles (need 21)")
             return
@@ -243,6 +350,11 @@ class MainActivity : AppCompatActivity() {
             else -> "WAIT"
         }
 
+        if (label == "UP" || label == "DOWN") {
+            pendingLabel = label
+            pendingMinute = minuteNow
+        }
+
         val rsiText = String.format(Locale.US, "%.1f", rsiValue)
         val strengthText = String.format(Locale.US, "%.2f", strength)
         val trend = if (ema5 > ema13) "▲" else "▼"
@@ -257,7 +369,7 @@ class MainActivity : AppCompatActivity() {
         val w = webView.width
         val h = webView.height
         if (w <= 0 || h <= 0) {
-            statusText.text = "WebView not ready"
+            setStatus("WebView not ready")
             return
         }
         overlay.visibility = View.INVISIBLE
@@ -274,8 +386,8 @@ class MainActivity : AppCompatActivity() {
                 if (result == PixelCopy.SUCCESS) {
                     analyze(bitmap, w, h)
                 } else {
-                    statusText.text = "Capture failed (code $result)"
-                    addHistory("● WAIT   capture failed")
+                    setStatus("Capture failed (code $result)")
+                    addHistory("CHECK   capture failed")
                 }
             }, Handler(Looper.getMainLooper()))
         } else {
@@ -369,7 +481,9 @@ class MainActivity : AppCompatActivity() {
 
             val width = maxX - minX + 1
             val height = maxY - minY + 1
-            if (width in 3..40 && height >= 8 && count >= 20) {
+            val isNormal = width in 3..40 && height >= 8 && count >= 20
+            val isFlat = width in 6..40 && height in 2..7 && count >= 30
+            if (isNormal || isFlat) {
                 candidates.add(Candle((minX + maxX) / 2, color, minX, maxX, minY, maxY))
             } else if (count >= 20) {
                 rejectedBoxes.add(Rect(left + minX, top + minY, left + maxX, top + maxY))
@@ -421,10 +535,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val minuteNow = System.currentTimeMillis() / 60000
+        evaluatePending(candles, minuteNow)
         if (candles.isEmpty()) {
             showSignal("WAIT", "-", "-", "-", 0, "No candles found. Open the chart page.")
         } else {
-            updateSignal(candles, top)
+            updateSignal(candles, top, minuteNow)
         }
 
         val overlayBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -463,6 +579,9 @@ class MainActivity : AppCompatActivity() {
 
         overlay.setImageBitmap(overlayBitmap)
         overlay.visibility = View.VISIBLE
+        overlay.postDelayed({
+            if (running) overlay.visibility = View.GONE
+        }, 4000)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -540,15 +659,26 @@ class MainActivity : AppCompatActivity() {
         chipRow.layoutParams = chipParams
         signalCard.addView(chipRow)
 
+        statsText = TextView(this)
+        statsText.textSize = 13f
+        statsText.setTypeface(null, Typeface.BOLD)
+        statsText.setTextColor(Color.parseColor("#B0BEC5"))
+        statsText.gravity = Gravity.CENTER
+        val statsParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+        statsParams.topMargin = dp(6)
+        statsText.layoutParams = statsParams
+        signalCard.addView(statsText)
+
         statusText = TextView(this)
-        statusText.text = "Stopped. Open the chart page and press Start."
         statusText.textSize = 11f
         statusText.setTextColor(Color.parseColor("#90A4AE"))
         statusText.gravity = Gravity.CENTER
         val statusParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         )
-        statusParams.topMargin = dp(4)
+        statusParams.topMargin = dp(2)
         statusText.layoutParams = statusParams
         signalCard.addView(statusText)
 
@@ -563,20 +693,27 @@ class MainActivity : AppCompatActivity() {
         buttonRow.orientation = LinearLayout.HORIZONTAL
 
         buttonRow.addView(makeButton("Start", "#2E7D32") {
-            running = true
-            startCapture()
+            if (!running) {
+                running = true
+                lastCaptureMinute = -1L
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                setStatus("Auto mode ON")
+                handler.post(ticker)
+            }
         })
         buttonRow.addView(makeButton("Stop", "#C62828") {
             running = false
+            handler.removeCallbacks(ticker)
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             overlay.visibility = View.GONE
-            statusText.text = "Stopped"
+            pendingLabel = null
+            setStatus("Stopped")
         })
         buttonRow.addView(makeButton("Refresh", "#455A64") {
             webView.reload()
         })
         buttonRow.addView(makeButton("Clear", "#37474F") {
-            overlay.visibility = View.GONE
-            clearHistory()
+            confirmReset()
         })
         buttonRow.addView(makeButton("History", "#1565C0") {
             showHistory()
@@ -585,6 +722,9 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(panel)
         setContentView(root)
+
+        refreshStats()
+        setStatus("Stopped. Open the chart page and press Start.")
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -597,5 +737,10 @@ class MainActivity : AppCompatActivity() {
         })
 
         webView.loadUrl("https://quotex.io")
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(ticker)
+        super.onDestroy()
     }
 }
