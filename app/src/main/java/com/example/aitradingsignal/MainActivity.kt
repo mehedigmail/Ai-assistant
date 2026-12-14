@@ -232,14 +232,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun recordWindow(id: String, ch: Char) {
         var s = (prefs().getString("res_$id", "") ?: "") + ch
-        if (s.length > 60) {
-            s = s.substring(s.length - 60)
+        if (s.length > 300) {
+            s = s.substring(s.length - 300)
         }
         prefs().edit().putString("res_$id", s).apply()
     }
 
     private fun scoreBlock(): String {
-        val sb = StringBuilder("Strategy scores (last 60 results):\n")
+        val sb = StringBuilder("Strategy scores (last 300 results):\n")
         for (id in strategyIds) {
             val (w, l) = windowStats(id)
             val total = w + l
@@ -259,7 +259,7 @@ class MainActivity : AppCompatActivity() {
         val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         val lines = ArrayList<String>(loadHistoryLines())
         lines.add(0, "$time  $text")
-        while (lines.size > 200) {
+        while (lines.size > 400) {
             lines.removeAt(lines.size - 1)
         }
         prefs().edit().putString("history", lines.joinToString("\n")).apply()
@@ -557,7 +557,7 @@ class MainActivity : AppCompatActivity() {
                     bestAnyId = id
                     bestAnyN = cnt
                 }
-                if (rate >= 60.0) qualified.add(id)
+                if (cnt >= 100 && rate >= 60.0) qualified.add(id)
             }
         }
 
@@ -588,9 +588,9 @@ class MainActivity : AppCompatActivity() {
             if (bestAnyId.isNotEmpty()) {
                 val rateText = String.format(Locale.US, "%.0f", bestAnyRate)
                 val name = strategyNames[bestAnyId] ?: bestAnyId
-                message = "No strategy at 60% yet. Best: $name $rateText% of $bestAnyN"
+                message = "Not proven yet. Best: $name $rateText% of $bestAnyN (need 100 at 60%)"
             } else {
-                message = "Collecting data: best strategy has $maxN/30 results"
+                message = "Collecting data: $maxN/100 results so far"
             }
         } else if (upVotes == 0 && downVotes == 0) {
             mainLabel = "WAIT"
@@ -600,7 +600,7 @@ class MainActivity : AppCompatActivity() {
             message = "Proven strategies disagree ($upVotes up, $downVotes down)"
         } else {
             mainLabel = if (upVotes > 0) "UP" else "DOWN"
-            val level = if (refN >= 60 && refRate >= 64.0) "HIGH" else "LOW"
+            val level = if (refN >= 200 && refRate >= 62.0) "HIGH" else "MEDIUM"
             val rateText = String.format(Locale.US, "%.0f", refRate)
             val name = strategyNames[refId] ?: refId
             val agree = upVotes + downVotes
