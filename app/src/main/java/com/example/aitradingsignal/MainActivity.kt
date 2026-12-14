@@ -46,6 +46,8 @@ class MainActivity : AppCompatActivity() {
         var bodyBottom: Int = 0
     }
 
+    private class Pending(val label: String, val minute: Long)
+
     private lateinit var webView: WebView
     private lateinit var overlay: ImageView
     private lateinit var signalCard: LinearLayout
@@ -58,8 +60,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var chipCandles: TextView
 
     private var running = false
-    private var pendingLabel: String? = null
-    private var pendingMinute = 0L
+    private val pendingList = ArrayList<Pending>()
     private var statusBase = ""
     private var lastCaptureMinute = -1L
 
@@ -208,6 +209,11 @@ class MainActivity : AppCompatActivity() {
         prefs().edit().putString("history", lines.joinToString("\n")).apply()
     }
 
+    private fun addCount(key: String) {
+        val p = prefs()
+        p.edit().putInt(key, p.getInt(key, 0) + 1).apply()
+    }
+
     private fun clearHistory() {
         prefs().edit().remove("history").apply()
         setStatus("History cleared")
@@ -215,7 +221,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun resetAll() {
         prefs().edit().clear().apply()
-        pendingLabel = null
+        pendingList.clear()
         refreshStats()
         setStatus("Score and history cleared")
     }
@@ -280,40 +286,44 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun evaluatePending(candles: List<Candle>, minuteNow: Long) {
-        val label = pendingLabel ?: return
-        pendingLabel = null
-        val arrow = if (label == "UP") "▲ UP" else "▼ DOWN"
+        val iterator = pendingList.iterator()
+        while (iterator.hasNext()) {
+            val p = iterator.next()
+            val diff = minuteNow - p.minute
+            if (diff < 2L) continue
+            iterator.remove()
 
-        if (minuteNow - pendingMinute != 1L) {
-            addHistory("RESULT  skipped ($arrow)  a check was missed")
-            return
-        }
-        if (candles.size < 3) {
-            addHistory("RESULT  unknown ($arrow)  too few candles")
-            return
-        }
+            val arrow = if (p.label == "UP") "▲ UP" else "▼ DOWN"
+            if (diff > 2L) {
+                addHistory("RESULT  skipped ($arrow)  a check was missed")
+                continue
+            }
+            if (candles.size < 3) {
+                addHistory("RESULT  unknown ($arrow)  too few candles")
+                continue
+            }
 
-        val c = candles[candles.size - 2]
-        val bodyHeight = c.bodyBottom - c.bodyTop + 1
-        val letter = if (c.color == 1) "G" else "R"
-        val edit = prefs().edit()
-        val text: String
+            val c = candles[candles.size - 2]
+            val tradeTime = SimpleDateFormat("HH:mm", Locale.US)
+                .format(Date((p.minute + 1) * 60000))
+            val bodyHeight = c.bodyBottom - c.bodyTop + 1
+            val letter = if (c.color == 1) "G" else "R"
 
-        if (bodyHeight <= 2) {
-            edit.putInt("draws", prefs().getInt("draws", 0) + 1)
-            text = "RESULT  = DRAW ($arrow, candle flat)"
-        } else {
-            val win = (label == "UP" && c.color == 1) || (label == "DOWN" && c.color == 2)
-            if (win) {
-                edit.putInt("wins", prefs().getInt("wins", 0) + 1)
-                text = "RESULT  ✔ WIN ($arrow, candle $letter)"
+            if (bodyHeight <= 2) {
+                addCount("draws")
+                addHistory("RESULT  = DRAW ($arrow, $tradeTime candle flat)")
             } else {
-                edit.putInt("losses", prefs().getInt("losses", 0) + 1)
-                text = "RESULT  ✘ LOSS ($arrow, candle $letter)"
+                val win = (p.label == "UP" && c.color == 1) ||
+                    (p.label == "DOWN" && c.color == 2)
+                if (win) {
+                    addCount("wins")
+                    addHistory("RESULT  ✔ WIN ($arrow, $tradeTime candle $letter)")
+                } else {
+                    addCount("losses")
+                    addHistory("RESULT  ✘ LOSS ($arrow, $tradeTime candle $letter)")
+                }
             }
         }
-        edit.apply()
-        addHistory(text)
         refreshStats()
     }
 
@@ -323,9 +333,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val closed = candles.subList(0, candles.size - 1)
         val closes = ArrayList<Double>()
-        for (c in closed) {
+        for (c in candles) {
             val closeY = if (c.color == 1) c.bodyTop else c.bodyBottom
             closes.add(-(top + closeY).toDouble())
         }
@@ -351,8 +360,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (label == "UP" || label == "DOWN") {
-            pendingLabel = label
-            pendingMinute = minuteNow
+            pendingList.add(Pending(label, minuteNow))
         }
 
         val rsiText = String.format(Locale.US, "%.1f", rsiValue)
@@ -360,9 +368,37 @@ class MainActivity : AppCompatActivity() {
         val trend = if (ema5 > ema13) "▲" else "▼"
 
         showSignal(
-            label, rsiText, trend, strengthText, closed.size,
+            label, rsiText, trend, strengthText, candles.size,
             "Signal for the next 1-minute candle"
         )
+    }
+
+    private fun keepRegular(list: List<Candle>, dropped: MutableList<Candle>): List<Candle> {
+        if (list.size < 6) return list
+        val diffs = ArrayList<Int>()
+        for (i in 1 until list.size) {
+            val d = list[i].x - list[i - 1].x
+            if (d in 6..80) diffs.add(d)
+        }
+        if (diffs.size < 4) return list
+        diffs.sort()
+        val spacing = diffs[diffs.size / 2].toDouble()
+        val low = spacing * 0.75
+        val high = spacing * 1.3
+        val result = ArrayList<Candle>()
+        for (i in list.indices) {
+            var ok = false
+            for (j in list.indices) {
+                if (i == j) continue
+                val d = abs(list[i].x - list[j].x).toDouble()
+                if (d >= low && d <= high) {
+                    ok = true
+                    break
+                }
+            }
+            if (ok) result.add(list[i]) else dropped.add(list[i])
+        }
+        return result
     }
 
     private fun startCapture() {
@@ -492,17 +528,23 @@ class MainActivity : AppCompatActivity() {
 
         candidates.sortBy { it.x }
 
-        val candles = ArrayList<Candle>()
+        val merged = ArrayList<Candle>()
         for (c in candidates) {
-            val last = if (candles.isEmpty()) null else candles[candles.size - 1]
+            val last = if (merged.isEmpty()) null else merged[merged.size - 1]
             if (last != null && last.color == c.color && c.x - last.x < 3) {
                 last.minX = minOf(last.minX, c.minX)
                 last.maxX = maxOf(last.maxX, c.maxX)
                 last.minY = minOf(last.minY, c.minY)
                 last.maxY = maxOf(last.maxY, c.maxY)
             } else {
-                candles.add(c)
+                merged.add(c)
             }
+        }
+
+        val dropped = ArrayList<Candle>()
+        val candles = keepRegular(merged, dropped)
+        for (c in dropped) {
+            rejectedBoxes.add(Rect(left + c.minX, top + c.minY, left + c.maxX, top + c.maxY))
         }
 
         for (c in candles) {
@@ -581,7 +623,7 @@ class MainActivity : AppCompatActivity() {
         overlay.visibility = View.VISIBLE
         overlay.postDelayed({
             if (running) overlay.visibility = View.GONE
-        }, 4000)
+        }, 8000)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -706,7 +748,7 @@ class MainActivity : AppCompatActivity() {
             handler.removeCallbacks(ticker)
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             overlay.visibility = View.GONE
-            pendingLabel = null
+            pendingList.clear()
             setStatus("Stopped")
         })
         buttonRow.addView(makeButton("Refresh", "#455A64") {
