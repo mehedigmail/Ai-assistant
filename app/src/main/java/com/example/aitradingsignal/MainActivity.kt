@@ -47,31 +47,21 @@ class MainActivity : AppCompatActivity() {
         var bodyBottom: Int = 0
     }
 
-    private class Pending(val id: String, val label: String, val minute: Long)
+    private class Pending(val id: String, val label: String, val minute: Long, val pattern: String = "")
 
-    private val strategyIds = listOf("A", "B", "C", "D", "E", "F", "G", "H", "I", "J")
-    private val strategyNames = mapOf(
-        "A" to "Trend",
-        "B" to "RSI reversal",
-        "C" to "Streak reversal",
-        "D" to "Follow last candle",
-        "E" to "Opposite last candle",
-        "F" to "Trend pullback",
-        "G" to "Big candle reversal",
-        "H" to "Big candle follow",
-        "I" to "Range bounce",
-        "J" to "Breakout"
-    )
+    private val strategyIds = emptyList<String>()
+    private val strategyNames = emptyMap<String, String>()
 
     // ---- Settings you can tune ----
-    private val payout = 0.85            // broker payout, 0.85 = 85%
-    private val minResults = 100         // results a strategy needs before it can be trusted
+    private val payout = 0.92            // broker payout, 0.92 = 92%
+    private val minConfluence = 4        // how many of the 6 indicators must agree (4 = more signals, 5 = fewer but stronger)
     private val captureStart = 50        // chart is read at :50, 10 seconds before the candle closes
     private val captureEnd = 55
     private val maxLossStreak = 3        // pause MAIN signals after this many losses in a row
     private val pauseMinutes = 15L
-    private val allowUnproven = true     // give EARLY signals before any strategy is proven
-    private val minVoteMargin = 2        // early signal needs this many more votes on one side
+    private val learnMinSamples = 8      // results a setup needs before the app judges it
+    private val learnBlockRate = 0.45    // a setup that wins less often than this is skipped
+    private val learnWindow = 30         // the app remembers the last 30 results of each setup
     private val chartTop = 0.10f         // chart area inside the WebView (fractions)
     private val chartBottom = 0.58f
     private val chartLeft = 0.14f
@@ -182,6 +172,18 @@ class MainActivity : AppCompatActivity() {
         return chip
     }
 
+    private fun emaSeries(values: List<Double>, period: Int): List<Double> {
+        val k = 2.0 / (period + 1)
+        val out = ArrayList<Double>()
+        var e = values[0]
+        out.add(e)
+        for (i in 1 until values.size) {
+            e = values[i] * k + e * (1 - k)
+            out.add(e)
+        }
+        return out
+    }
+
     private fun ema(values: List<Double>, period: Int): Double {
         val k = 2.0 / (period + 1)
         var e = values[0]
@@ -272,6 +274,51 @@ class MainActivity : AppCompatActivity() {
         prefs().edit().putString("res_$id", s).apply()
     }
 
+    // ---------- Learning memory ----------
+    // A "setup" = direction + which of the 6 indicators agreed, e.g. UP:110101.
+    // Every result (win or loss) is saved for its setup. A setup that keeps losing is skipped.
+    private fun patternStats(pattern: String): Pair<Int, Int> {
+        val s = prefs().getString("res_P:$pattern", "") ?: ""
+        val recent = if (s.length > learnWindow) s.substring(s.length - learnWindow) else s
+        var w = 0
+        var l = 0
+        for (ch in recent) {
+            if (ch == 'W') w++ else if (ch == 'L') l++
+        }
+        return Pair(w, l)
+    }
+
+    private fun patternName(pattern: String): String {
+        val parts = pattern.split(":")
+        if (parts.size != 2) return pattern
+        val names = listOf("Trend", "MACD", "RSI", "Stoch", "Bollinger", "Candle")
+        val on = ArrayList<String>()
+        for (i in parts[1].indices) {
+            if (parts[1][i] == '1' && i < names.size) on.add(names[i])
+        }
+        return parts[0] + " " + on.joinToString("+")
+    }
+
+    private fun learningBlock(): String {
+        val sb = StringBuilder("What the app has learned:\n")
+        var any = false
+        for ((k, v) in prefs().all) {
+            if (!k.startsWith("res_P:") || v !is String) continue
+            val pattern = k.removePrefix("res_P:")
+            val st = patternStats(pattern)
+            val n = st.first + st.second
+            if (n == 0) continue
+            any = true
+            val skip = n >= learnMinSamples && st.first.toDouble() / n < learnBlockRate
+            sb.append(patternName(pattern) + ": " + st.first + "W-" + st.second + "L")
+            if (skip) sb.append("  (SKIPPED)")
+            sb.append("\n")
+        }
+        if (!any) sb.append("Nothing yet. It starts learning after the first results.\n")
+        sb.append("\n")
+        return sb.toString()
+    }
+
     private fun scoreBlock(): String {
         val sb = StringBuilder("Strategy scores (last 300 results):\n")
         for (id in strategyIds) {
@@ -310,7 +357,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun resetAll() {
-        prefs().edit().clear().apply()
+        val keep = HashMap<String, String>()
+        for ((k, v) in prefs().all) {
+            if (k.startsWith("res_P:") && v is String) keep[k] = v
+        }
+        val e = prefs().edit()
+        e.clear()
+        for ((k, v) in keep) e.putString(k, v)
+        e.apply()
         pendingList.clear()
         mainLossStreak = 0
         pauseUntilMinute = 0L
@@ -327,7 +381,7 @@ class MainActivity : AppCompatActivity() {
         }
         AlertDialog.Builder(this)
             .setTitle("History (${lines.size})")
-            .setMessage(scoreBlock() + body)
+            .setMessage(learningBlock() + body)
             .setPositiveButton("Close", null)
             .setNeutralButton("Clear history") { _, _ -> clearHistory() }
             .show()
@@ -435,7 +489,15 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         addCount("draws")
                     }
+                    if (outcome != 0 && p.pattern.isNotEmpty()) {
+                        recordWindow("P:" + p.pattern, if (outcome == 1) 'W' else 'L')
+                    }
                     parts.add("MAIN $mark")
+                } else if (p.id == "SHADOW") {
+                    if (outcome != 0 && p.pattern.isNotEmpty()) {
+                        recordWindow("P:" + p.pattern, if (outcome == 1) 'W' else 'L')
+                    }
+                    parts.add("skipped-setup $mark")
                 } else {
                     if (outcome == 1) {
                         recordWindow(p.id, 'W')
@@ -453,38 +515,22 @@ class MainActivity : AppCompatActivity() {
         refreshStats()
     }
 
-    // Early signal for the time before any strategy is proven: majority vote of the
-    // strategies that are doing at least slightly better than a coin flip so far.
-    private fun earlyVote(preds: Map<String, String>, forCandle: String): Pair<String, String>? {
-        val pool = ArrayList<String>()
-        for (id in strategyIds) {
-            val (w, l) = windowStats(id)
-            val cnt = w + l
-            if (cnt >= 20 && w * 100.0 / cnt >= 52.0) pool.add(id)
-        }
-        val voters: List<String> = if (pool.size >= 2) pool else strategyIds
-        var up = 0
-        var down = 0
-        for (id in voters) {
-            val p = preds[id] ?: "WAIT"
-            if (p == "UP") up++ else if (p == "DOWN") down++
-        }
-        if (abs(up - down) < minVoteMargin) return null
-        val label = if (up > down) "UP" else "DOWN"
-        return Pair(
-            label,
-            "Enter at $forCandle:00, 1 min  •  EARLY signal (unproven): $up up / $down down"
-        )
-    }
-
+    // New signal engine: "confluence". A signal is given only when several
+    // independent indicators point in the same direction at the same time.
+    //   1. Trend      EMA 9 / EMA 21 and the slope of EMA 21
+    //   2. MACD       (12, 26, 9) histogram momentum
+    //   3. RSI        (14) in a healthy zone and moving the right way
+    //   4. Stochastic (14, 3) %K crossing %D, not overbought / oversold
+    //   5. Bollinger  (20, 2) price still has room to move inside the band
+    //   6. Candle     the last closed candle confirms the direction
     private fun updateSignal(candles: List<Candle>, top: Int, minuteNow: Long) {
-        // Every strategy now uses only CLOSED candles. The last candle is still forming.
+        // Only CLOSED candles are used. The last candle is still forming.
         val closed = candles.subList(0, candles.size - 1)
         val n = closed.size
-        if (n < 21) {
+        if (n < 30) {
             showSignal(
                 "WAIT", "-", "-", "-", candles.size,
-                "Not enough candles (need 22 on screen)", "not enough candles"
+                "Not enough candles (need 31 on screen, zoom the chart out)", "not enough candles"
             )
             return
         }
@@ -502,203 +548,171 @@ class MainActivity : AppCompatActivity() {
             lowVals.add(-(top + c.maxY).toDouble())
         }
         val closes: List<Double> = closeVals
-
-        val ema5 = ema(closes, 5)
-        val ema13 = ema(closes, 13)
-        val rsiValue = rsi(closes, 14)
-        val trendUp = ema5 > ema13
+        val lastClose = closes[n - 1]
 
         var moveSum = 0.0
-        for (i in n - 14 until n) {
-            moveSum += abs(closes[i] - closes[i - 1])
-        }
-        val avgMove = moveSum / 14.0
-        val strength = if (avgMove > 0.0) abs(ema5 - ema13) / avgMove else 0.0
-        val quiet = avgMove < 2.0
-
-        val labelA = when {
-            avgMove <= 0.0 -> "WAIT"
-            strength < 0.3 -> "WAIT"
-            ema5 > ema13 && rsiValue >= 50.0 && rsiValue <= 70.0 -> "UP"
-            ema5 < ema13 && rsiValue <= 50.0 && rsiValue >= 30.0 -> "DOWN"
-            else -> "WAIT"
-        }
-
-        val labelB = when {
-            rsiValue <= 35.0 -> "UP"
-            rsiValue >= 65.0 -> "DOWN"
-            else -> "WAIT"
-        }
-
-        val last = closed[n - 1]
-        val lastFlat = last.bodyBottom - last.bodyTop + 1 <= 2
-
-        val labelD = if (lastFlat) "WAIT" else if (last.color == 1) "UP" else "DOWN"
-        val labelE = if (lastFlat) "WAIT" else if (last.color == 1) "DOWN" else "UP"
-
-        val sameThree = closed[n - 1].color == closed[n - 2].color &&
-            closed[n - 2].color == closed[n - 3].color
-        val labelC = if (sameThree) {
-            if (closed[n - 1].color == 1) "DOWN" else "UP"
-        } else {
-            "WAIT"
-        }
-
-        val labelF = when {
-            lastFlat -> "WAIT"
-            trendUp && last.color == 2 -> "UP"
-            !trendUp && last.color == 1 -> "DOWN"
-            else -> "WAIT"
-        }
-
         var bodySum = 0.0
         for (i in n - 14 until n) {
+            moveSum += abs(closes[i] - closes[i - 1])
             bodySum += abs(closeVals[i] - openVals[i])
         }
+        val avgMove = moveSum / 14.0
         val avgBody = bodySum / 14.0
-        val lastBody = abs(closeVals[n - 1] - openVals[n - 1])
-        val big = avgBody > 0.0 && lastBody > 2.0 * avgBody
-        val labelG = if (!big) "WAIT" else if (last.color == 1) "DOWN" else "UP"
-        val labelH = if (!big) "WAIT" else if (last.color == 1) "UP" else "DOWN"
+        val quiet = avgMove < 2.0
 
+        // 1. Trend
+        val ema9 = emaSeries(closes, 9)
+        val ema21 = emaSeries(closes, 21)
+        val trendUp = ema9[n - 1] > ema21[n - 1] && ema21[n - 1] > ema21[n - 6]
+        val trendDown = ema9[n - 1] < ema21[n - 1] && ema21[n - 1] < ema21[n - 6]
+
+        // 2. MACD (12, 26, 9)
+        val e12 = emaSeries(closes, 12)
+        val e26 = emaSeries(closes, 26)
+        val macdLine = ArrayList<Double>()
+        for (i in closes.indices) macdLine.add(e12[i] - e26[i])
+        val macdSignal = emaSeries(macdLine, 9)
+        val hist = macdLine[n - 1] - macdSignal[n - 1]
+        val histPrev = macdLine[n - 2] - macdSignal[n - 2]
+        val macdUp = hist > 0.0 && hist >= histPrev
+        val macdDown = hist < 0.0 && hist <= histPrev
+
+        // 3. RSI (14)
+        val rsiNow = rsi(closes, 14)
+        val rsiPrev = rsi(closes.subList(0, n - 1), 14)
+        val rsiUp = rsiNow >= 40.0 && rsiNow <= 68.0 && rsiNow > rsiPrev
+        val rsiDown = rsiNow >= 32.0 && rsiNow <= 60.0 && rsiNow < rsiPrev
+
+        // 4. Stochastic (14, 3)
+        fun stochAt(i: Int): Double {
+            var hi = highVals[i]
+            var lo = lowVals[i]
+            for (j in i - 13..i) {
+                if (highVals[j] > hi) hi = highVals[j]
+                if (lowVals[j] < lo) lo = lowVals[j]
+            }
+            return if (hi > lo) (closeVals[i] - lo) / (hi - lo) * 100.0 else 50.0
+        }
+        val k0 = stochAt(n - 1)
+        val k1 = stochAt(n - 2)
+        val k2 = stochAt(n - 3)
+        val d0 = (k0 + k1 + k2) / 3.0
+        val stochUp = k0 > d0 && k0 > k1 && k0 < 80.0
+        val stochDown = k0 < d0 && k0 < k1 && k0 > 20.0
+
+        // 5. Bollinger Bands (20, 2)
+        var smaSum = 0.0
+        for (i in n - 20 until n) smaSum += closes[i]
+        val sma20 = smaSum / 20.0
+        var varSum = 0.0
+        for (i in n - 20 until n) varSum += (closes[i] - sma20) * (closes[i] - sma20)
+        val sd20 = sqrt(varSum / 20.0)
+        val bbPos = if (sd20 > 0.0) (lastClose - (sma20 - 2.0 * sd20)) / (4.0 * sd20) else 0.5
+        val bbUp = bbPos >= 0.05 && bbPos <= 0.6
+        val bbDown = bbPos >= 0.4 && bbPos <= 0.95
+
+        // 6. Last closed candle confirms the direction
+        val last = closed[n - 1]
+        val lastFlat = last.bodyBottom - last.bodyTop + 1 <= 2
+        val lastBody = abs(closeVals[n - 1] - openVals[n - 1])
+        val strongEnough = avgBody > 0.0 && lastBody >= 0.5 * avgBody
+        val candleUp = !lastFlat && strongEnough && last.color == 1
+        val candleDown = !lastFlat && strongEnough && last.color == 2
+
+        // Do not buy at the top / sell at the bottom of the last 20 candles.
         var hi20 = highVals[n - 20]
         var lo20 = lowVals[n - 20]
         for (i in n - 20 until n) {
             if (highVals[i] > hi20) hi20 = highVals[i]
             if (lowVals[i] < lo20) lo20 = lowVals[i]
         }
-        val lastClose = closeVals[n - 1]
-        val labelI = if (hi20 > lo20) {
-            val pos = (lastClose - lo20) / (hi20 - lo20)
-            if (pos >= 0.9) "DOWN" else if (pos <= 0.1) "UP" else "WAIT"
-        } else {
-            "WAIT"
-        }
+        val pos20 = if (hi20 > lo20) (lastClose - lo20) / (hi20 - lo20) else 0.5
+        val blockUp = pos20 > 0.92
+        val blockDown = pos20 < 0.08
 
-        var hi10 = highVals[n - 11]
-        var lo10 = lowVals[n - 11]
-        for (i in n - 11 until n - 1) {
-            if (highVals[i] > hi10) hi10 = highVals[i]
-            if (lowVals[i] < lo10) lo10 = lowVals[i]
-        }
-        val labelJ = if (lastClose > hi10) "UP" else if (lastClose < lo10) "DOWN" else "WAIT"
+        var upCount = 0
+        if (trendUp) upCount++
+        if (macdUp) upCount++
+        if (rsiUp) upCount++
+        if (stochUp) upCount++
+        if (bbUp) upCount++
+        if (candleUp) upCount++
 
-        val preds = linkedMapOf(
-            "A" to labelA,
-            "B" to labelB,
-            "C" to labelC,
-            "D" to labelD,
-            "E" to labelE,
-            "F" to labelF,
-            "G" to labelG,
-            "H" to labelH,
-            "I" to labelI,
-            "J" to labelJ
-        )
+        var downCount = 0
+        if (trendDown) downCount++
+        if (macdDown) downCount++
+        if (rsiDown) downCount++
+        if (stochDown) downCount++
+        if (bbDown) downCount++
+        if (candleDown) downCount++
 
-        // All strategies keep collecting results, even when they are not trusted yet.
-        for (id in strategyIds) {
-            val l = preds[id] ?: "WAIT"
-            if (l != "WAIT") {
-                pendingList.add(Pending(id, l, minuteNow))
-            }
-        }
-
-        // A strategy is trusted only if the LOWER end of its confidence range
-        // is above the break-even win rate (depends on broker payout).
-        val qualified = ArrayList<String>()
-        val lbMap = HashMap<String, Double>()
-        var bestAnyId = ""
-        var bestAnyLb = -1.0
-        var bestAnyRate = 0.0
-        var bestAnyN = 0
-        var maxN = 0
-        for (id in strategyIds) {
-            val (w, l) = windowStats(id)
-            val cnt = w + l
-            if (cnt > maxN) maxN = cnt
-            if (cnt >= 30) {
-                val lb = wilsonLower(w, cnt)
-                lbMap[id] = lb
-                if (lb > bestAnyLb) {
-                    bestAnyLb = lb
-                    bestAnyId = id
-                    bestAnyRate = w * 100.0 / cnt
-                    bestAnyN = cnt
-                }
-                if (cnt >= minResults && lb >= breakeven) qualified.add(id)
-            }
-        }
-
-        var upVotes = 0
-        var downVotes = 0
-        var refId = ""
-        var refLb = -1.0
-        var refRate = 0.0
-        var refN = 0
-        for (id in qualified) {
-            val pred = preds[id] ?: "WAIT"
-            if (pred == "WAIT") continue
-            if (pred == "UP") upVotes++ else downVotes++
-            val (w, l) = windowStats(id)
-            val cnt = w + l
-            val lb = lbMap[id] ?: 0.0
-            if (lb > refLb) {
-                refLb = lb
-                refId = id
-                refN = cnt
-                refRate = w * 100.0 / cnt
-            }
-        }
+        val upBits = (if (trendUp) "1" else "0") + (if (macdUp) "1" else "0") +
+            (if (rsiUp) "1" else "0") + (if (stochUp) "1" else "0") +
+            (if (bbUp) "1" else "0") + (if (candleUp) "1" else "0")
+        val downBits = (if (trendDown) "1" else "0") + (if (macdDown) "1" else "0") +
+            (if (rsiDown) "1" else "0") + (if (stochDown) "1" else "0") +
+            (if (bbDown) "1" else "0") + (if (candleDown) "1" else "0")
 
         val forCandle = timeText(minuteNow + 1)
         var mainLabel = "WAIT"
-        val message: String
-        if (qualified.isEmpty()) {
-            val early = if (allowUnproven) earlyVote(preds, forCandle) else null
-            if (early != null) {
-                mainLabel = early.first
-                message = early.second
-            } else if (bestAnyId.isNotEmpty()) {
-                val rateText = String.format(Locale.US, "%.0f", bestAnyRate)
-                val name = strategyNames[bestAnyId] ?: bestAnyId
-                message = "Not proven yet. Best: $name $rateText% of $bestAnyN (needs a longer, stronger record)"
-            } else {
-                message = "Collecting data: $maxN/$minResults results so far"
-            }
-        } else if (upVotes == 0 && downVotes == 0) {
-            message = "${qualified.size} proven strategies, no setup right now"
-        } else if (upVotes > 0 && downVotes > 0) {
-            message = "Proven strategies disagree ($upVotes up, $downVotes down)"
-        } else {
-            mainLabel = if (upVotes > 0) "UP" else "DOWN"
-            val level = if (refN >= 200 && refLb >= breakeven + 0.03) "HIGH" else "MEDIUM"
-            val rateText = String.format(Locale.US, "%.0f", refRate)
-            val name = strategyNames[refId] ?: refId
-            val agree = upVotes + downVotes
-            message = "Enter at $forCandle:00, 1 min  •  evidence $level ($name $rateText% of $refN), $agree agree"
+        var agree = 0
+        if (upCount >= minConfluence && downCount <= 1 && !blockUp) {
+            mainLabel = "UP"
+            agree = upCount
+        } else if (downCount >= minConfluence && upCount <= 1 && !blockDown) {
+            mainLabel = "DOWN"
+            agree = downCount
         }
 
-        var finalMessage = message
-        if (mainLabel != "WAIT" && minuteNow < pauseUntilMinute) {
+        var message: String
+        if (mainLabel == "WAIT") {
+            message = "No clean setup this minute (UP $upCount/6, DOWN $downCount/6)"
+        } else {
+            val power = if (agree >= 6) "VERY STRONG" else if (agree == 5) "STRONG" else "GOOD"
+            message = "Enter at $forCandle:00, 1 min  •  $power ($agree/6 indicators agree)"
+        }
+
+        // Ask the memory: has this exact setup been losing lately?
+        var pattern = ""
+        var pw = 0
+        var pl = 0
+        var learnBlocked = false
+        if (mainLabel != "WAIT") {
+            pattern = mainLabel + ":" + (if (mainLabel == "UP") upBits else downBits)
+            val st = patternStats(pattern)
+            pw = st.first
+            pl = st.second
+            if (pw + pl >= learnMinSamples && pw.toDouble() / (pw + pl) < learnBlockRate) {
+                learnBlocked = true
+            }
+            if (pw + pl > 0 && !learnBlocked) {
+                message += "  •  this setup: ${pw}W-${pl}L"
+            }
+        }
+
+        if (mainLabel != "WAIT" && learnBlocked) {
+            // Not shown as a signal, but still tracked so the setup can earn trust back.
+            pendingList.add(Pending("SHADOW", mainLabel, minuteNow, pattern))
             mainLabel = "WAIT"
-            finalMessage = "Paused after $maxLossStreak losses in a row. Resumes at ${timeText(pauseUntilMinute)}"
+            message = "Skipped (learned): this setup won only $pw of its last ${pw + pl}"
+        } else if (mainLabel != "WAIT" && minuteNow < pauseUntilMinute) {
+            mainLabel = "WAIT"
+            message = "Paused after $maxLossStreak losses in a row. Resumes at ${timeText(pauseUntilMinute)}"
         } else if (mainLabel != "WAIT" && quiet) {
             mainLabel = "WAIT"
-            finalMessage = "Market too quiet, skipping this minute"
+            message = "Market too quiet, skipping this minute"
         }
 
         if (mainLabel == "UP" || mainLabel == "DOWN") {
-            pendingList.add(Pending("MAIN", mainLabel, minuteNow))
+            pendingList.add(Pending("MAIN", mainLabel, minuteNow, pattern))
         }
 
-        val predLine = strategyIds.joinToString(" ") { id -> id + arrow(preds[id] ?: "WAIT") }
-        val rsiText = String.format(Locale.US, "%.1f", rsiValue)
-        val strengthText = String.format(Locale.US, "%.2f", strength)
-        val trend = if (trendUp) "▲" else "▼"
-        val note = "for $forCandle candle | $predLine | RSI $rsiText"
+        val rsiText = String.format(Locale.US, "%.1f", rsiNow)
+        val best = if (upCount >= downCount) upCount else downCount
+        val trend = if (ema9[n - 1] > ema21[n - 1]) "▲" else "▼"
+        val note = "for $forCandle candle | UP $upCount/6 DOWN $downCount/6 | RSI $rsiText"
 
-        showSignal(mainLabel, rsiText, trend, strengthText, candles.size, finalMessage, note)
+        showSignal(mainLabel, rsiText, trend, "$best/6", candles.size, message, note)
     }
 
     private fun keepRegular(list: List<Candle>, dropped: MutableList<Candle>): List<Candle> {
