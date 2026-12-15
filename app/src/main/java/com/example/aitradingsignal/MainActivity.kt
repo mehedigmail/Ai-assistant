@@ -66,10 +66,12 @@ class MainActivity : AppCompatActivity() {
     // ---- Settings you can tune ----
     private val payout = 0.85            // broker payout, 0.85 = 85%
     private val minResults = 100         // results a strategy needs before it can be trusted
-    private val captureStart = 44        // chart is read between these seconds of each minute
-    private val captureEnd = 49
+    private val captureStart = 50        // chart is read at :50, 10 seconds before the candle closes
+    private val captureEnd = 55
     private val maxLossStreak = 3        // pause MAIN signals after this many losses in a row
     private val pauseMinutes = 15L
+    private val allowUnproven = true     // give EARLY signals before any strategy is proven
+    private val minVoteMargin = 2        // early signal needs this many more votes on one side
     private val chartTop = 0.10f         // chart area inside the WebView (fractions)
     private val chartBottom = 0.58f
     private val chartLeft = 0.14f
@@ -451,6 +453,30 @@ class MainActivity : AppCompatActivity() {
         refreshStats()
     }
 
+    // Early signal for the time before any strategy is proven: majority vote of the
+    // strategies that are doing at least slightly better than a coin flip so far.
+    private fun earlyVote(preds: Map<String, String>, forCandle: String): Pair<String, String>? {
+        val pool = ArrayList<String>()
+        for (id in strategyIds) {
+            val (w, l) = windowStats(id)
+            val cnt = w + l
+            if (cnt >= 20 && w * 100.0 / cnt >= 52.0) pool.add(id)
+        }
+        val voters: List<String> = if (pool.size >= 2) pool else strategyIds
+        var up = 0
+        var down = 0
+        for (id in voters) {
+            val p = preds[id] ?: "WAIT"
+            if (p == "UP") up++ else if (p == "DOWN") down++
+        }
+        if (abs(up - down) < minVoteMargin) return null
+        val label = if (up > down) "UP" else "DOWN"
+        return Pair(
+            label,
+            "Enter at $forCandle:00, 1 min  •  EARLY signal (unproven): $up up / $down down"
+        )
+    }
+
     private fun updateSignal(candles: List<Candle>, top: Int, minuteNow: Long) {
         // Every strategy now uses only CLOSED candles. The last candle is still forming.
         val closed = candles.subList(0, candles.size - 1)
@@ -629,7 +655,11 @@ class MainActivity : AppCompatActivity() {
         var mainLabel = "WAIT"
         val message: String
         if (qualified.isEmpty()) {
-            if (bestAnyId.isNotEmpty()) {
+            val early = if (allowUnproven) earlyVote(preds, forCandle) else null
+            if (early != null) {
+                mainLabel = early.first
+                message = early.second
+            } else if (bestAnyId.isNotEmpty()) {
                 val rateText = String.format(Locale.US, "%.0f", bestAnyRate)
                 val name = strategyNames[bestAnyId] ?: bestAnyId
                 message = "Not proven yet. Best: $name $rateText% of $bestAnyN (needs a longer, stronger record)"
