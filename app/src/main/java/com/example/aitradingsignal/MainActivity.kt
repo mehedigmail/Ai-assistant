@@ -31,6 +31,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.sqrt
 
 class MainActivity : AppCompatActivity() {
 
@@ -230,6 +231,19 @@ class MainActivity : AppCompatActivity() {
         return Pair(w, l)
     }
 
+    // Conservative score: lower bound of the 95% Wilson confidence interval.
+    // It helps avoid ranking a strategy highly from a small lucky sample.
+    private fun wilsonLowerBound(wins: Int, total: Int): Double {
+        if (total <= 0) return 0.0
+        val z = 1.96
+        val p = wins.toDouble() / total
+        val z2 = z * z
+        val denominator = 1.0 + z2 / total
+        val center = p + z2 / (2.0 * total)
+        val margin = z * sqrt((p * (1.0 - p) + z2 / (4.0 * total)) / total)
+        return (center - margin) / denominator
+    }
+
     private fun recordWindow(id: String, ch: Char) {
         var s = (prefs().getString("res_$id", "") ?: "") + ch
         if (s.length > 300) {
@@ -241,10 +255,16 @@ class MainActivity : AppCompatActivity() {
     private fun scoreBlock(): String {
         val sb = StringBuilder("Strategy scores (last 300 results):\n")
         for (id in strategyIds) {
+            val history = prefs().getString("res_$id", "") ?: ""
             val (w, l) = windowStats(id)
             val total = w + l
             val pct = if (total == 0) "-" else String.format(Locale.US, "%.0f%%", w * 100.0 / total)
-            sb.append("$id ${strategyNames[id] ?: id}: $w/$total  $pct\n")
+            val recent = history.takeLast(50)
+            val rw = recent.count { it == 'W' }
+            val rl = recent.count { it == 'L' }
+            val recentTotal = rw + rl
+            val recentPct = if (recentTotal == 0) "-" else String.format(Locale.US, "%.0f%%", rw * 100.0 / recentTotal)
+            sb.append("$id ${strategyNames[id] ?: id}: $w/$total $pct | recent $rw/$recentTotal $recentPct\n")
         }
         sb.append("\n")
         return sb.toString()
@@ -420,8 +440,12 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        // All indicators and strategies use fully closed candles only.
+        val closed = candles.subList(0, candles.size - 1)
+        val n = closed.size
+
         val closes = ArrayList<Double>()
-        for (c in candles) {
+        for (c in closed) {
             val closeY = if (c.color == 1) c.bodyTop else c.bodyBottom
             closes.add(-(top + closeY).toDouble())
         }
@@ -453,8 +477,6 @@ class MainActivity : AppCompatActivity() {
             else -> "WAIT"
         }
 
-        val closed = candles.subList(0, candles.size - 1)
-        val n = closed.size
         val last = closed[n - 1]
         val lastFlat = last.bodyBottom - last.bodyTop + 1 <= 2
 
@@ -541,70 +563,78 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val qualified = ArrayList<String>()
-        var bestAnyId = ""
-        var bestAnyRate = -1.0
-        var bestAnyN = 0
-        var maxN = 0
-        for (id in strategyIds) {
-            val (w, l) = windowStats(id)
-            val cnt = w + l
-            if (cnt > maxN) maxN = cnt
-            if (cnt >= 30) {
-                val rate = w * 100.0 / cnt
-                if (rate > bestAnyRate) {
-                    bestAnyRate = rate
-                    bestAnyId = id
-                    bestAnyN = cnt
-                }
-                if (cnt >= 100 && rate >= 60.0) qualified.add(id)
-            }
+        // Select by directional confluence first; D/E are simple opposite-candle
+        // rules and are excluded from the main vote so they cannot cancel each other.
+        // Historical results are only a tie-breaker, never treated as a guarantee.
+        val coreIds = listOf("A", "B", "C", "F", "G", "H", "I", "J")
+        val upVotes = coreIds.count { preds[it] == "UP" }
+        val downVotes = coreIds.count { preds[it] == "DOWN" }
+        val chosenDirection = when {
+            upVotes > downVotes -> "UP"
+            downVotes > upVotes -> "DOWN"
+            else -> "WAIT"
         }
 
-        var upVotes = 0
-        var downVotes = 0
-        var refId = ""
-        var refRate = -1.0
-        var refN = 0
-        for (id in qualified) {
-            val pred = preds[id] ?: "WAIT"
-            if (pred == "WAIT") continue
-            if (pred == "UP") upVotes++ else downVotes++
+        // A lone weak/simple candle-follow signal is not enough to force a direction.
+        val selectedCandidates = if (chosenDirection == "WAIT") {
+            emptyList()
+        } else {
+            coreIds.filter { preds[it] == chosenDirection }
+        }
+
+        val priority = mapOf(
+            "A" to 6.0, "F" to 6.0, "J" to 5.0, "B" to 4.5,
+            "I" to 4.0, "C" to 3.0, "G" to 2.5, "H" to 2.5
+        )
+        var selectedId = ""
+        var selectedRate = 0.0
+        var selectedN = 0
+        var selectedRecentRate = 0.0
+        var bestRank = Double.NEGATIVE_INFINITY
+
+        for (id in selectedCandidates) {
+            val history = prefs().getString("res_$id", "") ?: ""
             val (w, l) = windowStats(id)
-            val cnt = w + l
-            val rate = w * 100.0 / cnt
-            if (rate > refRate) {
-                refRate = rate
-                refId = id
-                refN = cnt
+            val total = w + l
+            val recent = history.takeLast(50)
+            val recentW = recent.count { it == 'W' }
+            val recentL = recent.count { it == 'L' }
+            val recentTotal = recentW + recentL
+            val recentRate = if (recentTotal > 0) recentW * 100.0 / recentTotal else 0.0
+            val rate = if (total > 0) w * 100.0 / total else 0.0
+            val historyScore = if (total >= 20) wilsonLowerBound(w, total) * 100.0 else 0.0
+            val confluenceBonus = maxOf(upVotes, downVotes) * 10.0
+            val samplePenalty = if (total in 1..19) 2.0 else 0.0
+            val rank = historyScore + (if (recentTotal >= 10) recentRate * 0.15 else 0.0) +
+                (priority[id] ?: 0.0) + confluenceBonus - samplePenalty
+
+            if (rank > bestRank) {
+                bestRank = rank
+                selectedId = id
+                selectedRate = rate
+                selectedN = total
+                selectedRecentRate = recentRate
             }
         }
 
         val forCandle = timeText(minuteNow + 1)
         val mainLabel: String
         val message: String
-        if (qualified.isEmpty()) {
+        val selectedPrediction = if (selectedId.isNotEmpty()) preds[selectedId] ?: "WAIT" else "WAIT"
+
+        if (selectedId.isEmpty()) {
             mainLabel = "WAIT"
-            if (bestAnyId.isNotEmpty()) {
-                val rateText = String.format(Locale.US, "%.0f", bestAnyRate)
-                val name = strategyNames[bestAnyId] ?: bestAnyId
-                message = "Not proven yet. Best: $name $rateText% of $bestAnyN (need 100 at 60%)"
-            } else {
-                message = "Collecting data: $maxN/100 results so far"
-            }
-        } else if (upVotes == 0 && downVotes == 0) {
-            mainLabel = "WAIT"
-            message = "${qualified.size} proven strategies, no setup right now"
-        } else if (upVotes > 0 && downVotes > 0) {
-            mainLabel = "WAIT"
-            message = "Proven strategies disagree ($upVotes up, $downVotes down)"
+            message = "No clear agreement among core strategies ($upVotes UP / $downVotes DOWN)"
         } else {
-            mainLabel = if (upVotes > 0) "UP" else "DOWN"
-            val level = if (refN >= 200 && refRate >= 62.0) "HIGH" else "MEDIUM"
-            val rateText = String.format(Locale.US, "%.0f", refRate)
-            val name = strategyNames[refId] ?: refId
-            val agree = upVotes + downVotes
-            message = "Enter at $forCandle:00, 1 min  •  evidence $level ($name $rateText% of $refN), $agree agree"
+            mainLabel = selectedPrediction
+            val name = strategyNames[selectedId] ?: selectedId
+            val rateText = String.format(Locale.US, "%.0f", selectedRate)
+            val recentText = String.format(Locale.US, "%.0f", selectedRecentRate)
+            message = if (selectedN == 0) {
+                "Signal: $name | core agreement ${maxOf(upVotes, downVotes)}/8 | no history yet | next candle $forCandle"
+            } else {
+                "Signal: $name | history $rateText% ($selectedN), recent $recentText% | agreement ${maxOf(upVotes, downVotes)}/8 | next candle $forCandle"
+            }
         }
 
         if (mainLabel == "UP" || mainLabel == "DOWN") {
@@ -615,7 +645,8 @@ class MainActivity : AppCompatActivity() {
         val rsiText = String.format(Locale.US, "%.1f", rsiValue)
         val strengthText = String.format(Locale.US, "%.2f", strength)
         val trend = if (trendUp) "▲" else "▼"
-        val note = "for $forCandle candle | $predLine | RSI $rsiText"
+        val chosenNote = if (selectedId.isEmpty()) "no selected strategy" else "selected $selectedId${arrow(selectedPrediction)}"
+        val note = "for $forCandle candle | $chosenNote | $predLine | RSI $rsiText"
 
         showSignal(mainLabel, rsiText, trend, strengthText, candles.size, message, note)
     }
