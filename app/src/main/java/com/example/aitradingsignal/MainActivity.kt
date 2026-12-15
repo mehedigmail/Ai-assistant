@@ -63,6 +63,25 @@ class MainActivity : AppCompatActivity() {
         "J" to "Breakout"
     )
 
+    // ---- Settings you can tune ----
+    private val payout = 0.85            // broker payout, 0.85 = 85%
+    private val minResults = 100         // results a strategy needs before it can be trusted
+    private val captureStart = 44        // chart is read between these seconds of each minute
+    private val captureEnd = 49
+    private val maxLossStreak = 3        // pause MAIN signals after this many losses in a row
+    private val pauseMinutes = 15L
+    private val chartTop = 0.10f         // chart area inside the WebView (fractions)
+    private val chartBottom = 0.58f
+    private val chartLeft = 0.14f
+
+    private val breakeven: Double
+        get() = 1.0 / (1.0 + payout)
+
+    private var mainLossStreak = 0
+    private var pauseUntilMinute = 0L
+    private var captureMinute = 0L
+    private var busy = false
+
     private lateinit var webView: WebView
     private lateinit var overlay: ImageView
     private lateinit var signalCard: LinearLayout
@@ -87,7 +106,7 @@ class MainActivity : AppCompatActivity() {
             val now = System.currentTimeMillis()
             val sec = ((now / 1000) % 60).toInt()
             val minute = now / 60000
-            if (sec in 48..53 && minute != lastCaptureMinute) {
+            if (sec in captureStart..captureEnd && minute != lastCaptureMinute && !busy) {
                 lastCaptureMinute = minute
                 startCapture()
             }
@@ -191,13 +210,25 @@ class MainActivity : AppCompatActivity() {
         return 100.0 - 100.0 / (1.0 + rs)
     }
 
+    // Lower end of the 95% confidence range of the true win rate (Wilson interval).
+    private fun wilsonLower(wins: Int, n: Int): Double {
+        if (n == 0) return 0.0
+        val z = 1.645
+        val p = wins.toDouble() / n
+        val z2 = z * z
+        val denom = 1.0 + z2 / n
+        val centre = p + z2 / (2.0 * n)
+        val margin = z * sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n)
+        return (centre - margin) / denom
+    }
+
     private fun refreshStatus() {
         if (!running) {
             statusText.text = statusBase
             return
         }
         val sec = ((System.currentTimeMillis() / 1000) % 60).toInt()
-        val wait = if (sec <= 48) 48 - sec else 108 - sec
+        val wait = if (sec <= captureStart) captureStart - sec else 60 + captureStart - sec
         statusText.text = "$statusBase  •  next check in ${wait}s"
     }
 
@@ -217,7 +248,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             val pct = w * 100.0 / total
             statsText.text = "Main: W $w  ·  L $l  ·  D $d  ·  " +
-                String.format(Locale.US, "%.1f", pct) + "%  (need 57%+)"
+                String.format(Locale.US, "%.1f", pct) + "%  (breakeven " + String.format(Locale.US, "%.1f", breakeven * 100) + "%)"
         }
     }
 
@@ -231,19 +262,6 @@ class MainActivity : AppCompatActivity() {
         return Pair(w, l)
     }
 
-    // Conservative score: lower bound of the 95% Wilson confidence interval.
-    // It helps avoid ranking a strategy highly from a small lucky sample.
-    private fun wilsonLowerBound(wins: Int, total: Int): Double {
-        if (total <= 0) return 0.0
-        val z = 1.96
-        val p = wins.toDouble() / total
-        val z2 = z * z
-        val denominator = 1.0 + z2 / total
-        val center = p + z2 / (2.0 * total)
-        val margin = z * sqrt((p * (1.0 - p) + z2 / (4.0 * total)) / total)
-        return (center - margin) / denominator
-    }
-
     private fun recordWindow(id: String, ch: Char) {
         var s = (prefs().getString("res_$id", "") ?: "") + ch
         if (s.length > 300) {
@@ -255,16 +273,10 @@ class MainActivity : AppCompatActivity() {
     private fun scoreBlock(): String {
         val sb = StringBuilder("Strategy scores (last 300 results):\n")
         for (id in strategyIds) {
-            val history = prefs().getString("res_$id", "") ?: ""
             val (w, l) = windowStats(id)
             val total = w + l
             val pct = if (total == 0) "-" else String.format(Locale.US, "%.0f%%", w * 100.0 / total)
-            val recent = history.takeLast(50)
-            val rw = recent.count { it == 'W' }
-            val rl = recent.count { it == 'L' }
-            val recentTotal = rw + rl
-            val recentPct = if (recentTotal == 0) "-" else String.format(Locale.US, "%.0f%%", rw * 100.0 / recentTotal)
-            sb.append("$id ${strategyNames[id] ?: id}: $w/$total $pct | recent $rw/$recentTotal $recentPct\n")
+            sb.append("$id ${strategyNames[id] ?: id}: $w/$total  $pct\n")
         }
         sb.append("\n")
         return sb.toString()
@@ -298,6 +310,8 @@ class MainActivity : AppCompatActivity() {
     private fun resetAll() {
         prefs().edit().clear().apply()
         pendingList.clear()
+        mainLossStreak = 0
+        pauseUntilMinute = 0L
         refreshStats()
         setStatus("Score and history cleared")
     }
@@ -408,8 +422,14 @@ class MainActivity : AppCompatActivity() {
                 if (p.id == "MAIN") {
                     if (outcome == 1) {
                         addCount("wins")
+                        mainLossStreak = 0
                     } else if (outcome == -1) {
                         addCount("losses")
+                        mainLossStreak++
+                        if (mainLossStreak >= maxLossStreak) {
+                            pauseUntilMinute = minuteNow + pauseMinutes
+                            mainLossStreak = 0
+                        }
                     } else {
                         addCount("draws")
                     }
@@ -432,23 +452,30 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateSignal(candles: List<Candle>, top: Int, minuteNow: Long) {
-        if (candles.size < 21) {
+        // Every strategy now uses only CLOSED candles. The last candle is still forming.
+        val closed = candles.subList(0, candles.size - 1)
+        val n = closed.size
+        if (n < 21) {
             showSignal(
                 "WAIT", "-", "-", "-", candles.size,
-                "Not enough candles (need 21)", "not enough candles"
+                "Not enough candles (need 22 on screen)", "not enough candles"
             )
             return
         }
 
-        // All indicators and strategies use fully closed candles only.
-        val closed = candles.subList(0, candles.size - 1)
-        val n = closed.size
-
-        val closes = ArrayList<Double>()
+        val closeVals = ArrayList<Double>()
+        val openVals = ArrayList<Double>()
+        val highVals = ArrayList<Double>()
+        val lowVals = ArrayList<Double>()
         for (c in closed) {
-            val closeY = if (c.color == 1) c.bodyTop else c.bodyBottom
-            closes.add(-(top + closeY).toDouble())
+            val cy = if (c.color == 1) c.bodyTop else c.bodyBottom
+            val oy = if (c.color == 1) c.bodyBottom else c.bodyTop
+            closeVals.add(-(top + cy).toDouble())
+            openVals.add(-(top + oy).toDouble())
+            highVals.add(-(top + c.minY).toDouble())
+            lowVals.add(-(top + c.maxY).toDouble())
         }
+        val closes: List<Double> = closeVals
 
         val ema5 = ema(closes, 5)
         val ema13 = ema(closes, 13)
@@ -456,12 +483,12 @@ class MainActivity : AppCompatActivity() {
         val trendUp = ema5 > ema13
 
         var moveSum = 0.0
-        val startIdx = closes.size - 14
-        for (i in startIdx until closes.size) {
+        for (i in n - 14 until n) {
             moveSum += abs(closes[i] - closes[i - 1])
         }
         val avgMove = moveSum / 14.0
         val strength = if (avgMove > 0.0) abs(ema5 - ema13) / avgMove else 0.0
+        val quiet = avgMove < 2.0
 
         val labelA = when {
             avgMove <= 0.0 -> "WAIT"
@@ -489,19 +516,6 @@ class MainActivity : AppCompatActivity() {
             if (closed[n - 1].color == 1) "DOWN" else "UP"
         } else {
             "WAIT"
-        }
-
-        val closeVals = ArrayList<Double>()
-        val openVals = ArrayList<Double>()
-        val highVals = ArrayList<Double>()
-        val lowVals = ArrayList<Double>()
-        for (c in closed) {
-            val cy = if (c.color == 1) c.bodyTop else c.bodyBottom
-            val oy = if (c.color == 1) c.bodyBottom else c.bodyTop
-            closeVals.add(-(top + cy).toDouble())
-            openVals.add(-(top + oy).toDouble())
-            highVals.add(-(top + c.minY).toDouble())
-            lowVals.add(-(top + c.maxY).toDouble())
         }
 
         val labelF = when {
@@ -556,6 +570,7 @@ class MainActivity : AppCompatActivity() {
             "J" to labelJ
         )
 
+        // All strategies keep collecting results, even when they are not trusted yet.
         for (id in strategyIds) {
             val l = preds[id] ?: "WAIT"
             if (l != "WAIT") {
@@ -563,78 +578,84 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Select by directional confluence first; D/E are simple opposite-candle
-        // rules and are excluded from the main vote so they cannot cancel each other.
-        // Historical results are only a tie-breaker, never treated as a guarantee.
-        val coreIds = listOf("A", "B", "C", "F", "G", "H", "I", "J")
-        val upVotes = coreIds.count { preds[it] == "UP" }
-        val downVotes = coreIds.count { preds[it] == "DOWN" }
-        val chosenDirection = when {
-            upVotes > downVotes -> "UP"
-            downVotes > upVotes -> "DOWN"
-            else -> "WAIT"
-        }
-
-        // A lone weak/simple candle-follow signal is not enough to force a direction.
-        val selectedCandidates = if (chosenDirection == "WAIT") {
-            emptyList()
-        } else {
-            coreIds.filter { preds[it] == chosenDirection }
-        }
-
-        val priority = mapOf(
-            "A" to 6.0, "F" to 6.0, "J" to 5.0, "B" to 4.5,
-            "I" to 4.0, "C" to 3.0, "G" to 2.5, "H" to 2.5
-        )
-        var selectedId = ""
-        var selectedRate = 0.0
-        var selectedN = 0
-        var selectedRecentRate = 0.0
-        var bestRank = Double.NEGATIVE_INFINITY
-
-        for (id in selectedCandidates) {
-            val history = prefs().getString("res_$id", "") ?: ""
+        // A strategy is trusted only if the LOWER end of its confidence range
+        // is above the break-even win rate (depends on broker payout).
+        val qualified = ArrayList<String>()
+        val lbMap = HashMap<String, Double>()
+        var bestAnyId = ""
+        var bestAnyLb = -1.0
+        var bestAnyRate = 0.0
+        var bestAnyN = 0
+        var maxN = 0
+        for (id in strategyIds) {
             val (w, l) = windowStats(id)
-            val total = w + l
-            val recent = history.takeLast(50)
-            val recentW = recent.count { it == 'W' }
-            val recentL = recent.count { it == 'L' }
-            val recentTotal = recentW + recentL
-            val recentRate = if (recentTotal > 0) recentW * 100.0 / recentTotal else 0.0
-            val rate = if (total > 0) w * 100.0 / total else 0.0
-            val historyScore = if (total >= 20) wilsonLowerBound(w, total) * 100.0 else 0.0
-            val confluenceBonus = maxOf(upVotes, downVotes) * 10.0
-            val samplePenalty = if (total in 1..19) 2.0 else 0.0
-            val rank = historyScore + (if (recentTotal >= 10) recentRate * 0.15 else 0.0) +
-                (priority[id] ?: 0.0) + confluenceBonus - samplePenalty
+            val cnt = w + l
+            if (cnt > maxN) maxN = cnt
+            if (cnt >= 30) {
+                val lb = wilsonLower(w, cnt)
+                lbMap[id] = lb
+                if (lb > bestAnyLb) {
+                    bestAnyLb = lb
+                    bestAnyId = id
+                    bestAnyRate = w * 100.0 / cnt
+                    bestAnyN = cnt
+                }
+                if (cnt >= minResults && lb >= breakeven) qualified.add(id)
+            }
+        }
 
-            if (rank > bestRank) {
-                bestRank = rank
-                selectedId = id
-                selectedRate = rate
-                selectedN = total
-                selectedRecentRate = recentRate
+        var upVotes = 0
+        var downVotes = 0
+        var refId = ""
+        var refLb = -1.0
+        var refRate = 0.0
+        var refN = 0
+        for (id in qualified) {
+            val pred = preds[id] ?: "WAIT"
+            if (pred == "WAIT") continue
+            if (pred == "UP") upVotes++ else downVotes++
+            val (w, l) = windowStats(id)
+            val cnt = w + l
+            val lb = lbMap[id] ?: 0.0
+            if (lb > refLb) {
+                refLb = lb
+                refId = id
+                refN = cnt
+                refRate = w * 100.0 / cnt
             }
         }
 
         val forCandle = timeText(minuteNow + 1)
-        val mainLabel: String
+        var mainLabel = "WAIT"
         val message: String
-        val selectedPrediction = if (selectedId.isNotEmpty()) preds[selectedId] ?: "WAIT" else "WAIT"
-
-        if (selectedId.isEmpty()) {
-            mainLabel = "WAIT"
-            message = "No clear agreement among core strategies ($upVotes UP / $downVotes DOWN)"
-        } else {
-            mainLabel = selectedPrediction
-            val name = strategyNames[selectedId] ?: selectedId
-            val rateText = String.format(Locale.US, "%.0f", selectedRate)
-            val recentText = String.format(Locale.US, "%.0f", selectedRecentRate)
-            message = if (selectedN == 0) {
-                "Signal: $name | core agreement ${maxOf(upVotes, downVotes)}/8 | no history yet | next candle $forCandle"
+        if (qualified.isEmpty()) {
+            if (bestAnyId.isNotEmpty()) {
+                val rateText = String.format(Locale.US, "%.0f", bestAnyRate)
+                val name = strategyNames[bestAnyId] ?: bestAnyId
+                message = "Not proven yet. Best: $name $rateText% of $bestAnyN (needs a longer, stronger record)"
             } else {
-                "Signal: $name | history $rateText% ($selectedN), recent $recentText% | agreement ${maxOf(upVotes, downVotes)}/8 | next candle $forCandle"
+                message = "Collecting data: $maxN/$minResults results so far"
             }
+        } else if (upVotes == 0 && downVotes == 0) {
+            message = "${qualified.size} proven strategies, no setup right now"
+        } else if (upVotes > 0 && downVotes > 0) {
+            message = "Proven strategies disagree ($upVotes up, $downVotes down)"
+        } else {
+            mainLabel = if (upVotes > 0) "UP" else "DOWN"
+            val level = if (refN >= 200 && refLb >= breakeven + 0.03) "HIGH" else "MEDIUM"
+            val rateText = String.format(Locale.US, "%.0f", refRate)
+            val name = strategyNames[refId] ?: refId
+            val agree = upVotes + downVotes
+            message = "Enter at $forCandle:00, 1 min  •  evidence $level ($name $rateText% of $refN), $agree agree"
+        }
+
+        var finalMessage = message
+        if (mainLabel != "WAIT" && minuteNow < pauseUntilMinute) {
+            mainLabel = "WAIT"
+            finalMessage = "Paused after $maxLossStreak losses in a row. Resumes at ${timeText(pauseUntilMinute)}"
+        } else if (mainLabel != "WAIT" && quiet) {
+            mainLabel = "WAIT"
+            finalMessage = "Market too quiet, skipping this minute"
         }
 
         if (mainLabel == "UP" || mainLabel == "DOWN") {
@@ -645,10 +666,9 @@ class MainActivity : AppCompatActivity() {
         val rsiText = String.format(Locale.US, "%.1f", rsiValue)
         val strengthText = String.format(Locale.US, "%.2f", strength)
         val trend = if (trendUp) "▲" else "▼"
-        val chosenNote = if (selectedId.isEmpty()) "no selected strategy" else "selected $selectedId${arrow(selectedPrediction)}"
-        val note = "for $forCandle candle | $chosenNote | $predLine | RSI $rsiText"
+        val note = "for $forCandle candle | $predLine | RSI $rsiText"
 
-        showSignal(mainLabel, rsiText, trend, strengthText, candles.size, message, note)
+        showSignal(mainLabel, rsiText, trend, strengthText, candles.size, finalMessage, note)
     }
 
     private fun keepRegular(list: List<Candle>, dropped: MutableList<Candle>): List<Candle> {
@@ -679,6 +699,34 @@ class MainActivity : AppCompatActivity() {
         return result
     }
 
+    private class Detection(
+        val candles: List<Candle>,
+        val rejected: List<Rect>,
+        val left: Int,
+        val top: Int,
+        val bw: Int,
+        val bh: Int
+    )
+
+    // Returns false when the candle spacing shows a candle was probably missed or doubled.
+    // A wrong candle count shifts every result by one candle, so such reads are skipped.
+    private fun chartLooksComplete(candles: List<Candle>): Boolean {
+        if (candles.size < 8) return true
+        val diffs = ArrayList<Int>()
+        for (i in 1 until candles.size) {
+            diffs.add(candles[i].x - candles[i - 1].x)
+        }
+        val sorted = diffs.sorted()
+        val median = sorted[sorted.size / 2].toDouble()
+        if (median <= 0.0) return false
+        val start = maxOf(0, diffs.size - 25)
+        for (i in start until diffs.size) {
+            if (diffs[i] > median * 1.6) return false
+            if (diffs[i] < median * 0.5) return false
+        }
+        return true
+    }
+
     private fun startCapture() {
         val w = webView.width
         val h = webView.height
@@ -686,6 +734,8 @@ class MainActivity : AppCompatActivity() {
             setStatus("WebView not ready")
             return
         }
+        busy = true
+        captureMinute = System.currentTimeMillis() / 60000
         overlay.visibility = View.INVISIBLE
         overlay.postDelayed({ captureNow(w, h) }, 150)
     }
@@ -700,6 +750,7 @@ class MainActivity : AppCompatActivity() {
                 if (result == PixelCopy.SUCCESS) {
                     analyze(bitmap, w, h)
                 } else {
+                    busy = false
                     setStatus("Capture failed (code $result)")
                     addHistory("CHECK   capture failed")
                 }
@@ -710,10 +761,31 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Heavy pixel work runs on a background thread so the screen never freezes.
     private fun analyze(bitmap: Bitmap, w: Int, h: Int) {
-        val top = (h * 0.10f).toInt()
-        val bottom = (h * 0.58f).toInt()
-        val left = (w * 0.14f).toInt()
+        Thread {
+            val detection = try {
+                detect(bitmap, w, h)
+            } catch (e: Exception) {
+                null
+            }
+            runOnUiThread {
+                busy = false
+                if (isFinishing || isDestroyed || !running) return@runOnUiThread
+                if (detection == null) {
+                    setStatus("Chart read failed")
+                    addHistory("CHECK   chart read failed")
+                } else {
+                    applyDetection(detection, w, h)
+                }
+            }
+        }.start()
+    }
+
+    private fun detect(bitmap: Bitmap, w: Int, h: Int): Detection {
+        val top = (h * chartTop).toInt()
+        val bottom = (h * chartBottom).toInt()
+        val left = (w * chartLeft).toInt()
         val bw = w - left
         val bh = bottom - top
 
@@ -795,7 +867,7 @@ class MainActivity : AppCompatActivity() {
 
             val width = maxX - minX + 1
             val height = maxY - minY + 1
-            val isNormal = width in 3..40 && height >= 8 && count >= 20
+            val isNormal = width in 1..40 && height >= 8 && count >= 8
             val isFlat = width in 6..40 && height in 2..7 && count >= 30
             if (isNormal || isFlat) {
                 candidates.add(Candle((minX + maxX) / 2, color, minX, maxX, minY, maxY))
@@ -837,7 +909,7 @@ class MainActivity : AppCompatActivity() {
                 counts[y - c.minY] = cnt
                 if (cnt > maxCount) maxCount = cnt
             }
-            val threshold = maxOf(3, (maxCount * 0.6f).toInt())
+            val threshold = maxOf(minOf(3, maxCount), (maxCount * 0.6f).toInt())
             var bTop = -1
             var bBottom = -1
             for (i in 0 until rows) {
@@ -855,14 +927,31 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val minuteNow = System.currentTimeMillis() / 60000
-        evaluatePending(candles, minuteNow)
+        return Detection(candles, rejectedBoxes, left, top, bw, bh)
+    }
+
+    private fun applyDetection(d: Detection, w: Int, h: Int) {
+        val candles = d.candles
+        val rejectedBoxes = d.rejected
+        val left = d.left
+        val top = d.top
+        val bw = d.bw
+        val bh = d.bh
+        val minuteNow = captureMinute
+
         if (candles.isEmpty()) {
             showSignal(
                 "WAIT", "-", "-", "-", 0,
                 "No candles found. Open the chart page.", "no candles found"
             )
+        } else if (!chartLooksComplete(candles)) {
+            showSignal(
+                "WAIT", "-", "-", "-", candles.size,
+                "Chart read unreliable (a candle looks missing). Skipping this minute.",
+                "unreliable read"
+            )
         } else {
+            evaluatePending(candles, minuteNow)
             updateSignal(candles, top, minuteNow)
         }
 
@@ -1031,6 +1120,7 @@ class MainActivity : AppCompatActivity() {
             if (!running) {
                 running = true
                 lastCaptureMinute = -1L
+                busy = false
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 setStatus("Auto mode ON")
                 handler.post(ticker)
